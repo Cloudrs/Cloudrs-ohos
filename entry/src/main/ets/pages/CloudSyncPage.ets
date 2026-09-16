@@ -1,7 +1,7 @@
 import { LoginWithHuaweiIDButton, loginComponentManager } from '@kit.AccountKit';
 import { CommonTitle } from '../components/CommonTitle';
 import { RestoredCloudAccounts } from '../components/RestoredCloudAccounts';
-import { CloudAccountProfile } from '../model/cloudsync/CloudAccountProfile';
+import { CloudAccountProfile, CloudAccountProfiles } from '../model/cloudsync/CloudAccountProfile';
 import { CloudThemeToken } from '../model/CloudTheme';
 import Constant from '../model/Constant';
 import { DEBUG } from 'BuildProfile';
@@ -10,18 +10,21 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { CloudProfileStore } from '../model/cloudsync/CloudProfileStore';
 import { CloudSyncScheduler } from '../utils/cloudsync/CloudSyncScheduler';
 import { CloudSyncUnlock } from '../utils/cloudsync/CloudSyncUnlock';
+import { LocalAccountGateway } from '../utils/cloudsync/LocalAccountGateway';
 import { CloudSyncStage, CloudSyncStagePolicy, HuaweiIdentityState }
   from '../model/cloudsync/CloudSyncStage';
 import { CloudSyncPublisher, CloudPublishTrace } from '../utils/cloudsync/CloudSyncPublisher';
 import { CloudSyncSchedulePolicy } from '../model/cloudsync/CloudSyncSchedulePolicy';
 import { CloudPreference } from '../model/cloudsync/CloudPreferencePolicy';
 import { LocalPreferenceGateway } from '../utils/cloudsync/LocalPreferenceGateway';
-import { CloudSyncCoordinator, CloudMergedState } from '../model/cloudsync/CloudSyncCoordinator';
+import { CloudSyncCoordinator, CloudMergedState, CloudDeviceSummary }
+  from '../model/cloudsync/CloudSyncCoordinator';
 import { CloudDeviceFileStore } from '../utils/cloudsync/CloudDeviceFileStore';
 import { CloudDeviceTag } from '../utils/cloudsync/CloudDeviceTag';
 import { HuaweiCloudIdentity } from '../utils/cloudsync/HuaweiCloudIdentity';
 import { CloudFileSyncService, CloudSyncStatus } from '../utils/cloudsync/CloudFileSyncService';
-import { CloudSyncStatusText, CloudSyncDisplay, CloudSyncTone } from '../model/cloudsync/CloudSyncStatusText';
+import { CloudSyncStatusText, CloudSyncDisplay, CloudSyncTone, CloudSyncAdvice }
+  from '../model/cloudsync/CloudSyncStatusText';
 import { showCloudConfirmDialog } from '../utils/CloudDialogUtil';
 import appLogger from '../utils/AppLogger';
 
@@ -41,11 +44,23 @@ export struct CloudSyncPage {
   /** 上次合并读到的设备数，用来说明"从几台设备拿到了数据" */
   @State private mergedDeviceCount: number = 0;
   private coordinator: CloudSyncCoordinator = new CloudSyncCoordinator();
+  /**
+   * 设备列表单独一个协调器。协调器用自增代次作废过期请求，
+   * 和 listRestored 共用一个实例时，两者在 aboutToAppear 里并发跑，
+   * 后启动的会把先启动的判成过期——表现为设备列表永远读不出来。
+   */
+  private deviceCoordinator: CloudSyncCoordinator = new CloudSyncCoordinator();
   @State private autoSyncEnabled: boolean = false;
   /** 页面展示哪一段。初值 CHECKING，别让引导登录闪一帧 */
   @State private stage: CloudSyncStage = CloudSyncStage.CHECKING;
   @State private debugUnlocked: boolean = false;
   @State private hasPendingChanges: boolean = false;
+  /** 需要用户动手才能恢复的问题。等网络、电量低这类会自愈的不进这里 */
+  @State private advice: CloudSyncAdvice | undefined = undefined;
+  /** 已经在本机登录过的账号键，用来把恢复列表里那几条标成“已登录” */
+  @State private signedInKeys: string[] = [];
+  /** 云目录里读到的每台设备，含本机；用来回答“我的东西到底在哪几台上” */
+  @State private devices: CloudDeviceSummary[] = [];
   private identityState: HuaweiIdentityState = HuaweiIdentityState.UNKNOWN;
   /** 华为账号标识受品牌规范约束，登录只能由官方组件发起，按钮文案不可自定义 */
   private huaweiSignInController: loginComponentManager.LoginWithHuaweiIDButtonController =
@@ -81,10 +96,12 @@ export struct CloudSyncPage {
       this.appContext = undefined;
     }
     this.loadRestoredProfiles();
+    this.loadDevices();
     this.observeCloudSync();
     this.autoSyncEnabled = CloudSyncScheduler.isEnabled();
     this.debugUnlocked = CloudSyncUnlock.isUnlocked();
     this.hasPendingChanges = CloudSyncScheduler.hasPending();
+    this.refreshSignedInKeys();
   }
 
   /**
@@ -107,17 +124,52 @@ export struct CloudSyncPage {
     }
   }
 
+  /**
+   * 读云目录里有哪些设备。只读不落库，失败一律静默——没登录华为账号、
+   * 没装云空间时这里失败是常态，不该在页面上报错。
+   */
+  private async loadDevices(): Promise<void> {
+    const generation = this.pageGeneration;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const merged = await this.deviceCoordinator.mergeAll(new HuaweiCloudIdentity(context),
+        new CloudDeviceFileStore(context));
+      if (generation === this.pageGeneration) {
+        this.devices = merged.devices;
+      }
+    } catch (error) {
+      appLogger.info('CloudSync', `device list skipped code=${(error as BusinessError).code ?? 'none'}`);
+    }
+  }
+
+  /** 除本机以外的设备。本机的情况页面上另有胶囊和"立即同步"在说，不必重复列 */
+  private otherDevices(): CloudDeviceSummary[] {
+    const own = CloudDeviceTag.current();
+    return this.devices.filter((device: CloudDeviceSummary) => device.deviceTag !== own);
+  }
+
+  /** 恢复列表里哪些账号本机已经登录过，登录过的就别再给一个"登录"按钮 */
+  private refreshSignedInKeys(): void {
+    const keys: string[] = [];
+    for (const profile of LocalAccountGateway.collect()) {
+      keys.push(CloudAccountProfiles.key(profile));
+    }
+    this.signedInKeys = keys;
+  }
+
   /** 订阅真实同步状态。失败不提示：拿不到状态时胶囊保持"尚未同步"，不编造。 */
   private observeCloudSync(): void {
     try {
       this.syncService.observe((status: CloudSyncStatus) => {
         this.syncDisplay = CloudSyncStatusText.describe(status);
+        this.advice = CloudSyncStatusText.advise(status);
       });
     } catch (error) {
       appLogger.info('CloudSync', `observe skipped code=${(error as BusinessError).code ?? 'none'}`);
     }
     this.syncService.refreshLastSyncTime().then((status: CloudSyncStatus) => {
       this.syncDisplay = CloudSyncStatusText.describe(status);
+      this.advice = CloudSyncStatusText.advise(status);
     }).catch(() => {});
   }
 
@@ -197,6 +249,7 @@ export struct CloudSyncPage {
   private cancelProbe(): void {
     this.pageGeneration++;
     this.coordinator.invalidate();
+    this.deviceCoordinator.invalidate();
     this.probeBusy = false;
     this.probeMessage = '';
   }
@@ -265,7 +318,8 @@ export struct CloudSyncPage {
   }
 
   private confirmClearRestored(): void {
-    if (!DEBUG || this.probeBusy) {
+    // 正式界面的"清除恢复记录"也走这里，所以不按 DEBUG 门控
+    if (this.probeBusy) {
       return;
     }
     showCloudConfirmDialog(this.getUIContext(), {
@@ -366,6 +420,11 @@ export struct CloudSyncPage {
           `${outcome.preferenceCount} 项配置${tomb}。记得点“触发端云同步”，否则文件只落在本地沙箱。`;
       }
     } catch (error) {
+      // 写不进云目录多半不是"等一会儿就好"，把成因和该做什么直接摆在页面上
+      const written = CloudSyncStatusText.adviceForWriteFailure((error as BusinessError).code);
+      if (written) {
+        this.advice = written;
+      }
       if (generation === this.pageGeneration) {
         this.probeMessage = this.describeFailure('CloudWriteProbe', error, trace.stage, 'cloud_file_write',
           trace.storeStage, '写入设备文件未完成。请检查账号服务配置与系统云同步开关。');
@@ -410,7 +469,8 @@ export struct CloudSyncPage {
   }
 
   private async restoreIntoProfiles(): Promise<void> {
-    if (!DEBUG || this.probeBusy) {
+    // 正式界面的"从其它设备恢复账号"也走这里，所以不按 DEBUG 门控
+    if (this.probeBusy) {
       return;
     }
     if (!this.appContext) {
@@ -524,6 +584,10 @@ export struct CloudSyncPage {
         Column({ space: CloudThemeToken.spacingPanel }) {
           this.hero()
 
+          if (this.advice) {
+            this.adviceBanner()
+          }
+
           if (this.stage === CloudSyncStage.READY) {
             this.readyCard()
           } else {
@@ -534,6 +598,10 @@ export struct CloudSyncPage {
             this.signInCard()
           } else if (this.stage === CloudSyncStage.LOCKED) {
             this.unlockCard()
+          }
+
+          if (this.stage === CloudSyncStage.READY && this.otherDevices().length > 0) {
+            this.deviceSection()
           }
 
           if (this.restoredProfiles.length > 0) {
@@ -824,6 +892,104 @@ export struct CloudSyncPage {
     .borderRadius(CloudThemeToken.cloudSyncCardRadius)
   }
 
+  /** 只在"不动手就永远不会好"的时候出现。跳转按钮刻意不做：真机上那个 want 解析不了 */
+  @Builder private adviceBanner() {
+    Row({ space: CloudThemeToken.spacingCard }) {
+      SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
+        .fontSize(CloudThemeToken.iconMd)
+        .fontColor([CloudThemeToken.danger])
+      Column({ space: CloudThemeToken.spacingTiny }) {
+        Text(this.advice?.title ?? '')
+          .fontSize(CloudThemeToken.textSizeSmallPlus)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(CloudThemeToken.danger)
+          .width('100%')
+        Text(this.advice?.detail ?? '')
+          .fontSize(CloudThemeToken.textSizeSmall)
+          .fontColor(CloudThemeToken.danger)
+          .width('100%')
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Top)
+    .padding(CloudThemeToken.spacingPanel)
+    .backgroundColor(CloudThemeToken.dangerSoft)
+    .borderRadius(CloudThemeToken.cloudSyncCardRadius)
+  }
+
+  /**
+   * 其它设备。协议本来就是每台设备一份文件，界面照实呈现比编一个"统一云端"诚实，
+   * 也顺带解释了为什么删除能同步过去、为什么两台设备不会互相覆盖。
+   */
+  @Builder private deviceSection() {
+    Column({ space: CloudThemeToken.spacingMd }) {
+      Row({ space: CloudThemeToken.spacingXl }) {
+        Text('其它设备')
+          .fontSize(CloudThemeToken.textSizeBodyPlus)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(CloudThemeToken.textPrimary)
+        Text(`${this.otherDevices().length} 台`)
+          .fontSize(CloudThemeToken.textSizeSmall)
+          .fontColor(CloudThemeToken.textSecondary)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+
+    Column() {
+      ForEach(this.otherDevices(), (device: CloudDeviceSummary, index: number) => {
+        Column() {
+          Row({ space: CloudThemeToken.spacingSection }) {
+            SymbolGlyph($r('sys.symbol.mobiledata_and_cloud'))
+              .fontSize(CloudThemeToken.iconXl)
+              .fontColor([CloudThemeToken.primary])
+            Column({ space: CloudThemeToken.spacingTiny }) {
+              // 老版本写的文件没有设备名，退回一句中性描述，不拿随机标记糊弄用户
+              Text(device.deviceName ?? '未命名设备')
+                .fontSize(CloudThemeToken.textSizeBodyPlus)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(CloudThemeToken.textPrimary)
+                .maxLines(CloudThemeToken.singleColumnMaxCount)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+              Text(`${device.profileCount} 个账号 · ${CloudSyncStatusText.describeUpdatedAt(device.updatedAt)}`)
+                .fontSize(CloudThemeToken.textSizeSmall)
+                .fontColor(CloudThemeToken.textSecondary)
+                .width('100%')
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+          .padding({ top: CloudThemeToken.spacingSection, bottom: CloudThemeToken.spacingSection })
+
+          if (index < this.otherDevices().length - CloudThemeToken.lineWidth) {
+            Divider().color(CloudThemeToken.line).strokeWidth(CloudThemeToken.lineWidth)
+          }
+        }
+        .width('100%')
+      }, (device: CloudDeviceSummary) => device.deviceTag)
+    }
+    .width('100%')
+    .padding({ left: CloudThemeToken.spacingPanel, right: CloudThemeToken.spacingPanel })
+    .backgroundColor(CloudThemeToken.surface)
+    .borderRadius(CloudThemeToken.cloudSyncCardRadius)
+
+    Button('从其它设备恢复账号', { buttonStyle: ButtonStyleMode.NORMAL })
+      .width('100%')
+      .enabled(!this.probeBusy)
+      .onClick(() => { this.restoreIntoProfiles(); })
+    Text('取回账号只会新增，不会覆盖或删除这台设备上已登录的账号。')
+      .fontSize(CloudThemeToken.textSizeSmall)
+      .fontColor(CloudThemeToken.textSecondary)
+      .width('100%')
+  }
+
   @Builder private restoredSection() {
     Column({ space: CloudThemeToken.spacingMd }) {
       Row({ space: CloudThemeToken.spacingXl }) {
@@ -837,14 +1003,23 @@ export struct CloudSyncPage {
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
-      Text('站点和用户名已恢复，登录凭据不会同步，需要各自登录一次。')
+      Text('站点地址和用户名已经取回，密码需要你再输一次。')
         .fontSize(CloudThemeToken.textSizeSmall)
         .fontColor(CloudThemeToken.textSecondary)
         .width('100%')
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
-    RestoredCloudAccounts({ profiles: this.restoredProfiles })
+    RestoredCloudAccounts({ profiles: this.restoredProfiles, signedInKeys: this.signedInKeys })
+    Button('清除恢复记录', { buttonStyle: ButtonStyleMode.NORMAL })
+      .width('100%')
+      .fontColor(CloudThemeToken.danger)
+      .enabled(!this.probeBusy)
+      .onClick(() => { this.confirmClearRestored(); })
+    Text('只清除这台设备上的恢复记录，云端快照和别的设备不受影响。')
+      .fontSize(CloudThemeToken.textSizeSmall)
+      .fontColor(CloudThemeToken.textSecondary)
+      .width('100%')
   }
 
   @Builder private footnote() {

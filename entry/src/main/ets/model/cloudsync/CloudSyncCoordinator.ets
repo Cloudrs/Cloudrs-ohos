@@ -17,11 +17,22 @@ export interface CloudDeviceDocumentLike {
   document: string;
 }
 
+/** 一台参与合并的设备。够页面把"其它设备"列出来，不含任何身份信息 */
+export interface CloudDeviceSummary {
+  deviceTag: string;
+  deviceName?: string;
+  updatedAt: number;
+  /** 这台设备当前还在的账号数，墓碑不算 */
+  profileCount: number;
+}
+
 export interface CloudMergedState {
   profiles: CloudAccountProfile[];
   preferences: CloudPreference[];
   /** 参与合并的设备文件数，含本机；新设备恢复时这个数说明"从几台设备拿到了数据" */
   deviceCount: number;
+  /** 每台设备的摘要，顺序按最近更新在前 */
+  devices: CloudDeviceSummary[];
 }
 
 /**
@@ -56,12 +67,19 @@ export class CloudSyncCoordinator {
     const profileGroups: CloudProfileRecord[][] = [];
     const preferenceGroups: CloudPreferenceRecord[][] = [];
     let deviceCount = 0;
+    const devices: CloudDeviceSummary[] = [];
     for (const entry of documents) {
       try {
         // 归属校验不放水：别的华为账号的文件即使在同一目录也绝不读进来
         const snapshot = CloudDeviceSnapshots.decode(entry.document, openId, entry.deviceTag);
         profileGroups.push(snapshot.profiles);
         preferenceGroups.push(snapshot.preferences);
+        devices.push({
+          deviceTag: snapshot.deviceTag,
+          deviceName: snapshot.deviceName,
+          updatedAt: snapshot.updatedAt,
+          profileCount: CloudSyncRecords.liveProfiles(snapshot.profiles).length
+        });
         deviceCount++;
       } catch (_) {
         // 版本不认、归属不符、内容损坏：跳过这台设备，其余照常合并
@@ -84,7 +102,9 @@ export class CloudSyncCoordinator {
     return {
       profiles: live,
       preferences: CloudSyncRecords.livePreferences(mergedPreferences),
-      deviceCount: deviceCount
+      deviceCount: deviceCount,
+      // 最近更新的排前面：用户找的通常是"刚在那台上改过"的设备
+      devices: devices.sort((a: CloudDeviceSummary, b: CloudDeviceSummary) => b.updatedAt - a.updatedAt)
     };
   }
 
@@ -94,7 +114,8 @@ export class CloudSyncCoordinator {
    */
   async publish(identity: CloudIdentityPort, store: CloudDeviceStore, deviceTag: string,
     profiles: CloudAccountProfile[], preferences: CloudPreference[],
-    deletedKeys: string[] = [], onStage: (stage: string) => void = () => {}): Promise<number> {
+    deletedKeys: string[] = [], onStage: (stage: string) => void = () => {},
+    deviceName?: string): Promise<number> {
     const generation = ++this.generation;
     onStage('huawei_login');
     const openId = await identity.signIn();
@@ -115,6 +136,7 @@ export class CloudSyncCoordinator {
       schemaVersion: CloudDeviceSnapshots.SCHEMA_VERSION,
       ownerOpenId: openId,
       deviceTag: deviceTag,
+      deviceName: deviceName,
       updatedAt: now,
       profiles: CloudSyncRecords.pruneTombstones(records, now),
       preferences: preferences.map((preference: CloudPreference) => {

@@ -1,6 +1,7 @@
 import { describe, it, expect } from '@ohos/hypium';
 import { cloudSync } from '@kit.CoreFileKit';
-import { CloudSyncStatusText, CloudSyncTone } from '../main/ets/model/cloudsync/CloudSyncStatusText';
+import { CloudSyncAdvice, CloudSyncStatusText, CloudSyncTone }
+  from '../main/ets/model/cloudsync/CloudSyncStatusText';
 import { CloudSyncStatus } from '../main/ets/utils/cloudsync/CloudFileSyncService';
 
 const NOW: number = 1_600_000_000_000;
@@ -12,6 +13,60 @@ function status(state: cloudSync.SyncState | undefined, error: cloudSync.ErrorTy
 
 export default function cloudSyncStatusTextTest() {
   describe('CloudSyncStatusText', () => {
+    it('deviceNeverSyncedReadsAsSuchInsteadOf1970', 0, () => {
+      // updatedAt 为 0 的设备文件是存在的（刚建还没发布过），
+      // 直接丢进相对时间会显示成"几万天前更新"
+      expect(CloudSyncStatusText.describeUpdatedAt(0, NOW)).assertEqual('尚未同步');
+      expect(CloudSyncStatusText.describeUpdatedAt(-1, NOW)).assertEqual('尚未同步');
+      expect(CloudSyncStatusText.describeUpdatedAt(NOW - 3 * 60 * 1000, NOW))
+        .assertEqual('3 分钟前更新');
+      // 别的设备时钟快一点会给出未来时间戳，不能显示成负数
+      expect(CloudSyncStatusText.describeUpdatedAt(NOW + 60 * 1000, NOW)).assertEqual('刚刚更新');
+    });
+
+    it('onlyProblemsTheUserMustActOnGetAnAdvice', 0, () => {
+      // 等网络、等 Wi-Fi、电量低、过热都会自己恢复，弹条幅只会制造焦虑
+      const transient: cloudSync.ErrorType[] = [
+        cloudSync.ErrorType.NETWORK_UNAVAILABLE,
+        cloudSync.ErrorType.WIFI_UNAVAILABLE,
+        cloudSync.ErrorType.BATTERY_LEVEL_LOW,
+        cloudSync.ErrorType.BATTERY_LEVEL_WARNING,
+        cloudSync.ErrorType.DEVICE_TEMPERATURE_TOO_HIGH,
+        cloudSync.ErrorType.REMOTE_SERVER_ABNORMAL,
+        cloudSync.ErrorType.NO_ERROR
+      ];
+      for (const error of transient) {
+        expect(CloudSyncStatusText.advise(status(undefined, error, 0)) === undefined).assertTrue();
+      }
+    });
+
+    it('storageFullTellsTheUserChangesAreNotLost', 0, () => {
+      // 满盘时最要紧的一句话是"变更没丢"，否则用户会以为白改了
+      const full = CloudSyncStatusText.advise(
+        status(undefined, cloudSync.ErrorType.CLOUD_STORAGE_FULL, 0)) as CloudSyncAdvice;
+      expect(full.title.length > 0).assertTrue();
+      expect(full.detail.includes('不会丢')).assertTrue();
+      const local = CloudSyncStatusText.advise(
+        status(undefined, cloudSync.ErrorType.LOCAL_STORAGE_FULL, 0)) as CloudSyncAdvice;
+      expect(local.title.length > 0).assertTrue();
+    });
+
+    it('writeDeniedCoversBothCausesBecauseTheCodeCannotTellThemApart', 0, () => {
+      // 13900012 在真机上既可能是没装云空间，也可能是开关被关，系统不区分
+      const denied = CloudSyncStatusText.adviceForWriteFailure(
+        CloudSyncStatusText.CLOUD_DIR_DENIED) as CloudSyncAdvice;
+      expect(denied.detail.includes('云空间')).assertTrue();
+      const absent = CloudSyncStatusText.adviceForWriteFailure(
+        CloudSyncStatusText.HUAWEI_ID_ABSENT) as CloudSyncAdvice;
+      expect(absent.title.includes('华为账号')).assertTrue();
+    });
+
+    it('unknownWriteFailureGetsNoInventedAdvice', 0, () => {
+      // 猜不出成因就别编，页面上那条通用错误提示比瞎指路强
+      expect(CloudSyncStatusText.adviceForWriteFailure(undefined) === undefined).assertTrue();
+      expect(CloudSyncStatusText.adviceForWriteFailure(13900042) === undefined).assertTrue();
+    });
+
     it('stallReasonWinsOverState', 0, () => {
       // 正在上传但网络断了：用户需要知道的是"为什么不动"，不是"在上传"
       const display = CloudSyncStatusText.describe(

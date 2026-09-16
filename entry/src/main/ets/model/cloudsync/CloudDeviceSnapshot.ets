@@ -8,6 +8,11 @@ export interface CloudDeviceSnapshot {
   schemaVersion: number;
   ownerOpenId: string;
   deviceTag: string;
+  /**
+   * 设备的市场名，只为了在"其它设备"列表里显示得像人话——deviceTag 是随机十六进制，
+   * 给用户看等于没说。可选字段：老文件没有这一项，读到 undefined 属正常。
+   */
+  deviceName?: string;
   updatedAt: number;
   profiles: CloudProfileRecord[];
   preferences: CloudPreferenceRecord[];
@@ -20,6 +25,24 @@ export class CloudDeviceSnapshots {
   static readonly DEVICE_TAG_PATTERN: RegExp = /^[a-z0-9]{8,32}$/;
   static readonly FILE_PREFIX: string = 'cloudrs-profiles-';
   static readonly FILE_SUFFIX: string = '-v2.json';
+
+  /** 设备名最多这么长，超了截断。这是展示用的标签，不是标识符 */
+  static readonly MAX_DEVICE_NAME_LENGTH: number = 64;
+
+  /**
+   * 设备名进的是用户自己的云文件，但仍要清洗：控制字符会把 JSON 和列表渲染搞乱，
+   * 超长的名字会挤掉整行。拿不到干净值就返回 undefined，宁可不显示也不显示垃圾。
+   */
+  static sanitizeDeviceName(name: string | undefined): string | undefined {
+    if (typeof name !== 'string') {
+      return undefined;
+    }
+    const trimmed = name.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    if (trimmed.length === 0) {
+      return undefined;
+    }
+    return trimmed.substring(0, CloudDeviceSnapshots.MAX_DEVICE_NAME_LENGTH);
+  }
 
   static checkDeviceTag(deviceTag: string): string {
     if (typeof deviceTag !== 'string' || !CloudDeviceSnapshots.DEVICE_TAG_PATTERN.test(deviceTag)) {
@@ -54,6 +77,7 @@ export class CloudDeviceSnapshots {
       schemaVersion: CloudDeviceSnapshots.SCHEMA_VERSION,
       ownerOpenId: snapshot.ownerOpenId,
       deviceTag: snapshot.deviceTag,
+      deviceName: CloudDeviceSnapshots.sanitizeDeviceName(snapshot.deviceName),
       updatedAt: snapshot.updatedAt,
       // 重建每一条：调用方多塞的字段进不来
       profiles: snapshot.profiles.map((record: CloudProfileRecord) =>
@@ -97,6 +121,8 @@ export class CloudDeviceSnapshots {
       schemaVersion: parsed.schemaVersion,
       ownerOpenId: parsed.ownerOpenId,
       deviceTag: parsed.deviceTag,
+      // 别的设备写的名字同样要清洗：文件可能来自旧版本，也可能被改过
+      deviceName: CloudDeviceSnapshots.sanitizeDeviceName(parsed.deviceName),
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
       profiles: parsed.profiles,
       preferences: parsed.preferences

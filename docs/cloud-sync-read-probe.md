@@ -219,6 +219,32 @@ openID 只在 probe 内部流转，既不返回也不交给页面。文档里「
 
 另外把合成资料的退路收紧成了显式开关：`CloudPublishOptions.allowDiagnosticProfiles` 只有 DEBUG 手动入口才传 true。自动发布在本机没有账号时发空列表，**绝不把 example.com 假账号悄悄写进用户云空间**。
 
+**2026-09-17 正式界面补齐三块并跨设备验通**（Mate 70 Pro + MateBook Pro）：
+
+| 验证项 | 结果 |
+|---|---|
+| 其它设备列表 | 手机上显示「HUAWEI MateBook Pro · 2 个账号 · 2 分钟前更新」，设备名跨设备写读正确 |
+| 从其它设备恢复 | 恢复出 2 个账号，列表与「密码需要你再输一次」文案正确 |
+| 清除恢复记录 | 「已清空 2 条本机恢复资料，云端快照未受影响」 |
+
+**快照加了可选 `deviceName`。** 之前只有随机 `deviceTag`，给用户看等于没说。
+`decode()` 是逐字段重建、不拒未知字段，所以这是前后兼容的改动，**不需要升 schemaVersion**：
+老版本读新文件忽略该字段，新版本读老文件拿到 undefined，界面退回「未命名设备」。
+名字取 `deviceInfo.marketName`，写入前清洗（去控制字符、截断 64 字符）。
+
+**验证时挖出一个并发缺陷**：`CloudSyncCoordinator` 用自增代次作废过期请求，
+而 `loadRestoredProfiles()`（走 listRestored）和 `loadDevices()`（走 mergeAll）
+在 aboutToAppear 里并发跑、共用同一个实例，后启动的把先启动的判成过期——
+表现为设备列表**永远读不出来**，日志只有一行 `device list skipped code=none`。
+已给设备列表单独一个协调器实例。
+
+**异常态只覆盖"不动手就永远不会好"的问题**：云空间满、本机空间满（来自
+`cloudSync.ErrorType`，是可探测的——早先判断"探测不到"是错的）、以及写云目录
+被拒（13900012）。等网络、等 Wi-Fi、电量低、设备过热都会自愈，只更新胶囊不弹条幅。
+
+条幅**刻意不带"前往系统设置"按钮**：真机实测 `action.settings.app.info` 解析不了
+（弹「暂无可用打开方式」），云空间那一页更没有公开的 want。路径直接写进文案。
+
 仍未验证：文件缓存与 Location 状态流转（`CloudFileCache`）、损坏 UTF-8 / 超限 / 读取途中切换账号或退后台等边界。这些边界都需要往云目录里放畸形文件，而 hdc 没有写权限，只能靠 DevEco Device File Browser 或再加临时的 DEBUG 构造入口。
 
 顺带记一个死路：`hdc shell` 只有 uid 2000，写不进应用云目录，`hdc file send` 同样被拒，`hdc shell -b <bundle>` 在这个版本没真进沙箱。手工塞测试文件只能用 DevEco Device File Browser——这也是加 DEBUG 写入口的直接原因：快照里的 ownerOpenId 必须等于本机账号的真实 OpenID，而代码刻意不记录也不展示它，手工根本拼不出能过归属校验的文件。

@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { CloudAccountProfile } from '../../model/cloudsync/CloudAccountProfile';
 import { CloudDeletionLog } from '../../model/cloudsync/CloudDeletionLog';
 import { CloudDiagnosticProfiles } from '../../model/cloudsync/CloudDiagnosticProfiles';
@@ -60,6 +61,22 @@ export class CloudSyncPublisher {
     return CloudSyncPublisher.context !== undefined;
   }
 
+  /**
+   * 写进云文件的设备名，只为了让别的设备把这台列成人话而不是一串随机十六进制。
+   * marketName 拿不到时退回 productModel，两个都没有就不写——宁可不显示也不编。
+   */
+  private static localDeviceName(): string | undefined {
+    try {
+      const market = deviceInfo.marketName;
+      if (typeof market === 'string' && market.length > 0) {
+        return market;
+      }
+      return deviceInfo.productModel;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
   static async publish(options: CloudPublishOptions = {}): Promise<CloudPublishOutcome> {
     const context = CloudSyncPublisher.context;
     if (!context) {
@@ -79,7 +96,7 @@ export class CloudSyncPublisher {
         store, deviceTag, profiles, preferences, deletedKeys, (nextStage: string) => {
           trace.stage = nextStage;
           AppLogger.info(TAG, `stage=${nextStage}`);
-        });
+        }, CloudSyncPublisher.localDeviceName());
       // 墓碑已经进了自己那份云文件，本机不必再记；只清这次真发出去的那些
       CloudDeletionLog.clear(deletedKeys);
       return {

@@ -6,6 +6,12 @@ import { CloudRouter } from '../utils/CloudRouter';
 @Component
 export struct RestoredCloudAccounts {
   @Prop profiles: CloudAccountProfile[] = [];
+  /** 本机已经登录过的账号键。登录过的就不该再给一个"登录"按钮 */
+  @Prop signedInKeys: string[] = [];
+
+  private alreadySignedIn(profile: CloudAccountProfile): boolean {
+    return this.signedInKeys.includes(CloudAccountProfiles.key(profile));
+  }
 
   /** 站点徽章只取首个字符，昵称为空时回落到用户名 */
   private initial(profile: CloudAccountProfile): string {
@@ -61,19 +67,28 @@ export struct RestoredCloudAccounts {
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)
 
-            Text('登录')
+            // 已登录的置灰且不可点：再点一次只会把用户送去重复输一遍密码
+            Text(this.alreadySignedIn(profile) ? '已登录' : '登录')
               .fontSize(CloudThemeToken.textSizeSmallPlus)
               .fontWeight(FontWeight.Medium)
-              .fontColor(CloudThemeToken.primary)
+              .fontColor(this.alreadySignedIn(profile)
+                ? CloudThemeToken.textSecondary : CloudThemeToken.primary)
               .padding({
                 left: CloudThemeToken.cloudSyncGoPaddingH,
                 right: CloudThemeToken.cloudSyncGoPaddingH,
                 top: CloudThemeToken.cloudSyncGoPaddingV,
                 bottom: CloudThemeToken.cloudSyncGoPaddingV
               })
-              .border({ width: CloudThemeToken.lineWidth, color: CloudThemeToken.primary })
+              .border({
+                width: CloudThemeToken.lineWidth,
+                color: this.alreadySignedIn(profile) ? CloudThemeToken.line : CloudThemeToken.primary
+              })
               .borderRadius(CloudThemeToken.cloudSyncGoRadius)
-              .onClick(() => CloudRouter.loginRestoredAccount(profile))
+              .onClick(() => {
+                if (!this.alreadySignedIn(profile)) {
+                  CloudRouter.loginRestoredAccount(profile);
+                }
+              })
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)

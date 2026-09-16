@@ -8,6 +8,8 @@ import { common, ApplicationStateChangeCallback } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CloudProfileStore } from '../model/cloudsync/CloudProfileStore';
 import { CloudDiagnosticProfiles } from '../model/cloudsync/CloudDiagnosticProfiles';
+import { CloudDeletionLog } from '../model/cloudsync/CloudDeletionLog';
+import { LocalAccountGateway } from '../utils/cloudsync/LocalAccountGateway';
 import { CloudPreference } from '../model/cloudsync/CloudPreferencePolicy';
 import { LocalPreferenceGateway } from '../utils/cloudsync/LocalPreferenceGateway';
 import { CloudSyncCoordinator, CloudMergedState } from '../model/cloudsync/CloudSyncCoordinator';
@@ -281,16 +283,23 @@ export struct CloudSyncPage {
       store = new CloudDeviceFileStore(context);
       const preferences = new LocalPreferenceGateway(context).collect();
       const deviceTag = CloudDeviceTag.current();
+      // 发布本机真实账号；一条都没有时退回合成资料，好让联调在未登录设备上也能走通
+      const local = LocalAccountGateway.collect();
+      const profiles = local.length > 0 ? local : CloudDiagnosticProfiles.build();
+      const deletedKeys = CloudDeletionLog.pending();
       // 只写本机那一份文件，别的设备的文件一律不碰
       const count = await this.coordinator.publish(new HuaweiCloudIdentity(context),
-        store, deviceTag, CloudDiagnosticProfiles.build(),
-        preferences, [], (nextStage: string) => {
+        store, deviceTag, profiles, preferences, deletedKeys, (nextStage: string) => {
           stage = nextStage;
           appLogger.info('CloudWriteProbe', `stage=${stage}`);
         });
+      // 墓碑已经进了自己那份云文件，本机不必再记；只清这次真发出去的那些
+      CloudDeletionLog.clear(deletedKeys);
       if (generation === this.pageGeneration) {
-        this.probeMessage = `已写入本机设备文件：${count} 条账号记录和 ${preferences.length} 项配置。` +
-          `记得点“触发端云同步”，否则文件只落在本地沙箱。`;
+        const source = local.length > 0 ? '本机账号' : '合成资料';
+        const tomb = deletedKeys.length > 0 ? `，含 ${deletedKeys.length} 条删除墓碑` : '';
+        this.probeMessage = `已写入本机设备文件：${count} 条账号记录（${source}）和 ` +
+          `${preferences.length} 项配置${tomb}。记得点“触发端云同步”，否则文件只落在本地沙箱。`;
       }
     } catch (error) {
       if (generation === this.pageGeneration) {

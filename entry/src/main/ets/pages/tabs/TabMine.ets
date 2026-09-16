@@ -2,6 +2,7 @@ import { DbUserInfo, SiteConfig, UserInfo, UserSetting, UserStorage } from "../.
 import { AboutPage } from "../AboutPage";
 import Constant from "../../model/Constant";
 import UserDatabase from "../../model/UserDatabase";
+import { CloudDeletionLog } from "../../model/cloudsync/CloudDeletionLog";
 import UserPreferences from "../../model/UserPreferences";
 import { CloudApi } from "../../model/net/CloudApi";
 import { CommonUtil } from "../../utils/CommonUtil";
@@ -1789,6 +1790,8 @@ export struct TabMine {
       onConfirm: () => {
         AppLogger.info(TAG, 'delete current credential')
         UserDatabase.deleteUserInfo(this.currentUser, this.currentUrl)
+        // 同上：删除意图要留痕，否则别的设备下次合并会把这个账号带回来
+        CloudDeletionLog.record(this.currentUrl, this.currentUser)
         ActiveAccount.clear()
         this.closeSettingsSheet()
         CloudRouter.resetToLogin()

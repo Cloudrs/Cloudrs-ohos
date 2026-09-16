@@ -7,6 +7,7 @@ import cloudSyncDataTest from '../../../test/CloudSyncData.test';
 import cloudSyncStatusTextTest from '../../../test/CloudSyncStatusText.test';
 import cloudPreferencesTest from '../../../test/CloudPreferences.test';
 import cloudSyncRecordsTest from '../../../test/CloudSyncRecords.test';
+import cloudDeletionLogTest from '../../../test/CloudDeletionLog.test';
 
 export default function testsuite() {
   abilityTest();
@@ -18,4 +19,5 @@ export default function testsuite() {
   cloudSyncStatusTextTest();
   cloudPreferencesTest();
   cloudSyncRecordsTest();
+  cloudDeletionLogTest();
 }

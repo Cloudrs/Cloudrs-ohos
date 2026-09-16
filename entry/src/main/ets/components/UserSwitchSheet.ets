@@ -1,5 +1,6 @@
 import { DbUserInfo } from "../model/net/ApiTypes";
 import UserDatabase from "../model/UserDatabase";
+import { CloudDeletionLog } from "../model/cloudsync/CloudDeletionLog";
 import { CloudThemeToken } from "../model/CloudTheme";
 import { showCloudConfirmDialog } from "../utils/CloudDialogUtil";
 import { ActiveAccount } from "../utils/ActiveAccount";
@@ -42,6 +43,8 @@ export struct UserSwitchSheet {
       confirmText: $r('app.string.dialog_delete'),
       onConfirm: () => {
         UserDatabase.deleteUserInfo(user.username, user.url)
+        // 记一笔删除意图：账号删掉就查不到了，别的设备得靠墓碑才知道它被删了
+        CloudDeletionLog.record(user.url, user.username)
         if (this.isCurrentUser(user)) {
           ActiveAccount.clear()
         }

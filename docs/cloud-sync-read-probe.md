@@ -116,6 +116,16 @@ openID 只在 probe 内部流转，既不返回也不交给页面。文档里「
 
 2026-09-16 跨设备验证：设备 A 写自己那份并触发同步；设备 B（本机从未写过任何文件）触发同步后「已从 1 台设备合并出 2 个账号资料」，配置 9 项也一并带到。
 
+## 真实账号与删除传播
+
+发布时用 `LocalAccountGateway.collect()` 读本机 `UserDatabase` 并经 `CloudAccountProfiles.project()` 投影；本机一个账号都没有时退回合成资料，好让联调在未登录设备上也能走通。只取站点、用户名和昵称——密码、cookie、refresh_token 在 `project()` 里就进不来。
+
+**删除必须单独记账。** 账号从 `UserDatabase` 删掉之后就查不到了，但别的设备得知道"它被删了"，否则下次合并会把它当新账号带回来。所以两个删除入口（`UserSwitchSheet` 的垃圾桶、`TabMine` 的删除当前凭证）都在删的那一刻调 `CloudDeletionLog.record`，发布时转成墓碑，发布成功后清账。
+
+清账只去掉这次真的发布出去的那些——发布期间新删的账号不能被一起抹掉，否则那条删除永远传不出去。
+
+逻辑放在 `CloudDeletionLedger`（纯函数，可测），读写偏好的薄壳是 `CloudDeletionLog`。分开是因为薄壳依赖 `UserPreferences`，而单测环境里它没有 context，读写都是空操作——混在一起就整个测不了。
+
 ## 固定诊断文件
 
 名称：cloudrs-account-profiles-v1.json，位于应用自己的 cloudFileDir 根目录。

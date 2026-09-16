@@ -1,0 +1,231 @@
+import { CloudAccountProfile } from './CloudAccountProfile';
+import { CloudPreference } from './CloudPreferencePolicy';
+import { CloudDeviceSnapshot, CloudDeviceSnapshots } from './CloudDeviceSnapshot';
+import { CloudProfileRecord, CloudPreferenceRecord, CloudSyncRecords } from './CloudSyncRecords';
+import { CloudIdentityPort } from './CloudRestoreProbe';
+
+/** 云目录里的多设备文件。实现见 utils/cloudsync/CloudDeviceFileStore。 */
+export interface CloudDeviceStore {
+  readAll(): Promise<CloudDeviceDocumentLike[]>;
+  readOwn(deviceTag: string): Promise<string | undefined>;
+  writeOwn(deviceTag: string, document: string): Promise<void>;
+  removeOwn(deviceTag: string): Promise<boolean>;
+}
+
+export interface CloudDeviceDocumentLike {
+  deviceTag: string;
+  document: string;
+}
+
+export interface CloudMergedState {
+  profiles: CloudAccountProfile[];
+  preferences: CloudPreference[];
+  /** 参与合并的设备文件数，含本机；新设备恢复时这个数说明"从几台设备拿到了数据" */
+  deviceCount: number;
+}
+
+/**
+ * 多设备协调。读把所有设备的文件合并（新设备/重装靠这个拿回数据），
+ * 写只改本机那一份——每个文件单写者，不会触发端云协同的整文件写冲突。
+ */
+export class CloudSyncCoordinator {
+  private generation: number = 0;
+
+  invalidate(): void {
+    this.generation++;
+  }
+
+  /** 合并读取。单份文件坏掉只跳过它，不让一份坏文件毁掉整次恢复。 */
+  async mergeAll(identity: CloudIdentityPort, store: CloudDeviceStore,
+    onStage: (stage: string) => void = () => {}): Promise<CloudMergedState> {
+    const generation = ++this.generation;
+    onStage('huawei_login');
+    const openId = await identity.signIn();
+    this.assertActive(generation);
+    if (typeof openId !== 'string' || openId.length === 0 || openId.length > 256) {
+      throw new Error('INVALID_HUAWEI_IDENTITY');
+    }
+    onStage('account_check_before');
+    await identity.assertCurrent(openId);
+    this.assertActive(generation);
+    onStage('cloud_file_read');
+    const documents = await store.readAll();
+    this.assertActive(generation);
+    onStage('snapshot_merge');
+    const profileGroups: CloudProfileRecord[][] = [];
+    const preferenceGroups: CloudPreferenceRecord[][] = [];
+    let deviceCount = 0;
+    for (const entry of documents) {
+      try {
+        // 归属校验不放水：别的华为账号的文件即使在同一目录也绝不读进来
+        const snapshot = CloudDeviceSnapshots.decode(entry.document, openId, entry.deviceTag);
+        profileGroups.push(snapshot.profiles);
+        preferenceGroups.push(snapshot.preferences);
+        deviceCount++;
+      } catch (_) {
+        // 版本不认、归属不符、内容损坏：跳过这台设备，其余照常合并
+      }
+    }
+    const mergedProfiles = CloudSyncRecords.mergeProfiles(profileGroups);
+    const mergedPreferences = CloudSyncRecords.mergePreferences(preferenceGroups);
+    onStage('account_check_after');
+    await identity.assertCurrent(openId);
+    this.assertActive(generation);
+    onStage('complete');
+    return {
+      profiles: CloudSyncRecords.liveProfiles(mergedProfiles),
+      preferences: CloudSyncRecords.livePreferences(mergedPreferences),
+      deviceCount: deviceCount
+    };
+  }
+
+  /**
+   * 把本机状态写进自己那份文件。删除以墓碑表达，否则别的设备下次合并会把账号带回来。
+   * 落盘前后都校验账号：签名后账号若被切走，不能把旧身份的数据写进新账号的云目录。
+   */
+  async publish(identity: CloudIdentityPort, store: CloudDeviceStore, deviceTag: string,
+    profiles: CloudAccountProfile[], preferences: CloudPreference[],
+    deletedKeys: string[] = [], onStage: (stage: string) => void = () => {}): Promise<number> {
+    const generation = ++this.generation;
+    onStage('huawei_login');
+    const openId = await identity.signIn();
+    this.assertActive(generation);
+    if (typeof openId !== 'string' || openId.length === 0 || openId.length > 256) {
+      throw new Error('INVALID_HUAWEI_IDENTITY');
+    }
+    onStage('account_check_before');
+    await identity.assertCurrent(openId);
+    this.assertActive(generation);
+
+    onStage('snapshot_encode');
+    const previous = await this.readOwnSnapshot(store, deviceTag, openId);
+    // 时钟回拨保护：本次时间戳不能早于自己上一版，否则这次修改永远赢不过旧值
+    const now = CloudSyncRecords.monotonicNow(previous?.updatedAt ?? 0);
+    const records = CloudSyncCoordinator.buildRecords(previous, profiles, deletedKeys, now);
+    const snapshot: CloudDeviceSnapshot = {
+      schemaVersion: CloudDeviceSnapshots.SCHEMA_VERSION,
+      ownerOpenId: openId,
+      deviceTag: deviceTag,
+      updatedAt: now,
+      profiles: CloudSyncRecords.pruneTombstones(records, now),
+      preferences: preferences.map((preference: CloudPreference) => {
+        const record: CloudPreferenceRecord = {
+          key: preference.key,
+          value: preference.value,
+          updatedAt: now
+        };
+        return CloudSyncRecords.validatePreferenceRecord(record);
+      })
+    };
+    const document = CloudDeviceSnapshots.encode(snapshot);
+    // 用读路径自检：写出去的必须是读得回来的
+    CloudDeviceSnapshots.decode(document, openId, deviceTag);
+
+    onStage('account_check_after');
+    await identity.assertCurrent(openId);
+    this.assertActive(generation);
+    onStage('cloud_file_write');
+    await store.writeOwn(deviceTag, document);
+    this.assertActive(generation);
+    onStage('complete');
+    return snapshot.profiles.length;
+  }
+
+  /** 只删本机那一份文件，别的设备的不碰 */
+  async withdraw(identity: CloudIdentityPort, store: CloudDeviceStore,
+    deviceTag: string): Promise<boolean> {
+    const generation = ++this.generation;
+    const openId = await identity.signIn();
+    this.assertActive(generation);
+    await identity.assertCurrent(openId);
+    this.assertActive(generation);
+    const removed = await store.removeOwn(deviceTag);
+    this.assertActive(generation);
+    return removed;
+  }
+
+  /**
+   * 把本机现状与自己上一版比对，得出这次要写的记录。
+   * 只有内容真的变了才更新时间戳，否则每次发布都把自己刷成最新、白白赢过别的设备。
+   */
+  private static buildRecords(previous: CloudDeviceSnapshot | undefined,
+    profiles: CloudAccountProfile[], deletedKeys: string[], now: number): CloudProfileRecord[] {
+    const previousByKey = new Map<string, CloudProfileRecord>();
+    if (previous) {
+      for (const record of previous.profiles) {
+        try {
+          const checked = CloudSyncRecords.validateProfileRecord(record);
+          previousByKey.set(CloudSyncRecords.profileKey(checked), checked);
+        } catch (_) {
+          // 自己上一版里的坏记录：丢掉，不要带进新版本
+        }
+      }
+    }
+    const result = new Map<string, CloudProfileRecord>();
+    for (const profile of profiles) {
+      const candidate: CloudProfileRecord = {
+        siteUrl: profile.siteUrl,
+        username: profile.username,
+        displayName: profile.displayName,
+        updatedAt: now,
+        deleted: false
+      };
+      const key = CloudSyncRecords.profileKey(candidate);
+      const old = previousByKey.get(key);
+      if (old && !old.deleted && old.displayName === candidate.displayName) {
+        // 没变就沿用旧时间戳，别去抢别的设备的修改
+        candidate.updatedAt = old.updatedAt;
+      }
+      result.set(key, CloudSyncRecords.validateProfileRecord(candidate));
+    }
+    // 删除的账号留墓碑；本机不再有这条，但别的设备还得知道它被删了
+    for (const key of deletedKeys) {
+      const old = previousByKey.get(key);
+      if (result.has(key)) {
+        continue;
+      }
+      const parsed = JSON.parse(key) as string[];
+      if (!Array.isArray(parsed) || parsed.length !== 2) {
+        continue;
+      }
+      try {
+        result.set(key, CloudSyncRecords.validateProfileRecord({
+          siteUrl: parsed[0],
+          username: parsed[1],
+          displayName: old?.displayName ?? '',
+          updatedAt: old?.deleted === true ? old.updatedAt : now,
+          deleted: true
+        }));
+      } catch (_) {
+        // 删除键本身不合法：跳过，不要写一条标识不出账号的墓碑
+      }
+    }
+    // 自己上一版里的墓碑要继续带着，直到过期被 pruneTombstones 清掉
+    for (const entry of previousByKey.entries()) {
+      if (!result.has(entry[0]) && entry[1].deleted) {
+        result.set(entry[0], entry[1]);
+      }
+    }
+    return Array.from(result.values());
+  }
+
+  private async readOwnSnapshot(store: CloudDeviceStore, deviceTag: string,
+    openId: string): Promise<CloudDeviceSnapshot | undefined> {
+    const document = await store.readOwn(deviceTag);
+    if (document === undefined) {
+      return undefined;
+    }
+    try {
+      return CloudDeviceSnapshots.decode(document, openId, deviceTag);
+    } catch (_) {
+      // 自己上一版损坏或归属变了：当作没有，从头写一份新的
+      return undefined;
+    }
+  }
+
+  private assertActive(generation: number): void {
+    if (generation !== this.generation) {
+      throw new Error('STALE_CLOUD_READ');
+    }
+  }
+}

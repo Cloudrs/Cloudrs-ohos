@@ -3,6 +3,7 @@ import cloudSyncDataTest from './CloudSyncData.test';
 import cloudRestoreProbeTest from './CloudRestoreProbe.test';
 import cloudSyncStatusTextTest from './CloudSyncStatusText.test';
 import cloudPreferencesTest from './CloudPreferences.test';
+import cloudSyncRecordsTest from './CloudSyncRecords.test';
 
 export default function testsuite() {
   localUnitTest();
@@ -10,4 +11,5 @@ export default function testsuite() {
   cloudRestoreProbeTest();
   cloudSyncStatusTextTest();
   cloudPreferencesTest();
+  cloudSyncRecordsTest();
 }

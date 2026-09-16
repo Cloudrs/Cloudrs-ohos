@@ -461,6 +461,15 @@ export class CloudThemeToken {
   static readonly cloudSyncNoteIconSize: number = 15
   static readonly cloudSyncDebugDashWidth: number = 1
   static readonly cloudSyncGradientAngle: number = 145
+  // 正式入口的主行动按钮，和卡片圆角拉开一档才不显得是卡片的一部分
+  static readonly cloudSyncActionRadius: number = 20
+  // 渐变卡上的说明文字：压到 0.9 既能退到标题后面，又不至于在浅色渐变上糊掉
+  static readonly cloudSyncBuyBodyOpacity: number = 0.9
+  static readonly cloudSyncBuyTagBackground: ResourceColor = 'rgba(255, 255, 255, 0.22)'
+  // 渐变卡上的失效按钮：系统默认的 disabled 灰压在蓝底上几乎看不见，
+  // 改成半透明白底 + 实心白字——看得出不可点，但字要读得清
+  static readonly cloudSyncBuyDisabledBackground: ResourceColor = 'rgba(255, 255, 255, 0.24)'
+  static readonly cloudSyncBuyDisabledText: ResourceColor = 'rgba(255, 255, 255, 0.75)'
   static readonly loginFooterButtonGap: number = 10
   static readonly loginFooterIconPadding: number = 5
   // 官方华为账号图标按钮的边长取 iconRadius 的两倍，这里对齐 smallIconButtonSize

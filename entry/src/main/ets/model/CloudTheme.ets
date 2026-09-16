@@ -438,6 +438,8 @@ export class CloudThemeToken {
   static readonly loginInputDisappearDuration: number = 150
   static readonly loginFooterButtonGap: number = 10
   static readonly loginFooterIconPadding: number = 5
+  // 官方华为账号图标按钮的边长取 iconRadius 的两倍，这里对齐 smallIconButtonSize
+  static readonly loginFooterHuaweiIconRadius: number = 18
   static readonly loginPrivacyTextSize: number = 11
   static readonly loginPrivacyLinkHeight: number = 13
   static readonly loginPrivacyCheckboxSize: number = 16

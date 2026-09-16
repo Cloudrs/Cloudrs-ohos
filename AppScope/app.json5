@@ -2,6 +2,7 @@
   "app": {
     "bundleName": "com.dreamflytech.cloudrs",
     "vendor": "dreamflytech",
+    "cloudFileSyncEnabled": true,
     "versionCode": 2609111,
     "versionName": "1.4.4",
     "icon": "$media:app_icon",

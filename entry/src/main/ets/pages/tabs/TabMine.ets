@@ -1177,6 +1177,11 @@ export struct TabMine {
       this.photoBackupRow()
       this.rowWithNext($r('app.media.ic_more_setting'),
         CloudThemeToken.settingIconMoreBackground,
+        '华为云同步',
+        '暂未开放',
+        () => { CloudRouter.push(Constant.CLOUD_SYNC_PAGE) })
+      this.rowWithNext($r('app.media.ic_more_setting'),
+        CloudThemeToken.settingIconMoreBackground,
         $r('app.string.more_setting'),
         undefined,
         () => {

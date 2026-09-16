@@ -1,0 +1,108 @@
+# 华为云空间只读验证
+
+此功能用于联调，不是正式同步或免费恢复入口。仅 DEBUG 构建在“华为云同步”页面显示“验证账号与云目录”。
+
+## 当前实现
+
+- HuaweiCloudIdentity 使用 Account Kit 的原生登录请求获取当前系统账号 OpenID，校验请求 state；不通过解析未验签 JWT 来建立身份，不存储授权码或 Token。
+- forceLogin=false：未登录时提示用户去系统设置登录，不自动拉起账号登录页面。
+- getHuaweiIDState 在读取前后检查 OpenID 与当前系统账号一致。
+- CloudRestoreProbe 通过会话代次丢弃失效结果；页面离开、应用退到后台均使当前读取失效。
+- CloudProfileFileReader 只读取 context.cloudFileDir 下固定文件，不创建目录或文件、不上传、不删除。
+- 文件必须为普通文件，不跟随最终文件的符号链接，最大 2 MiB；分块读取，校验大小及修改时间，使用严格 UTF-8 解码。
+- 缺失文件、未缓存、系统同步关闭或读取失败不会转换为“空账号列表恢复成功”。
+- 调试结果仅展示读取数量，不持久化到正式账号库，也不向恢复账号 UI 注入数据。
+
+## 平台配置
+
+AppScope/app.json5 已设置 cloudFileSyncEnabled=true，使应用具备云文件同步配置。此开关不会替代用户在 设置 → 云空间 里的本应用同步开关。正式构建不向云目录写任何文件；写入仅存在于 DEBUG 的快照入口。
+
+用户已提供 App ID `5765880207856084893`，已以字符串写入 entry/src/main/module.json5 的 module.metadata.app_id。
+
+用户已提供 Client ID `112699293`，已以字符串配置 module.metadata.client_id。App ID 与 Client ID 分别配置，客户端不保存 Client Secret。
+
+2026-09-15 设备验证结果（HarmonyOS API 24 phone，debug 签名）：Account Kit 调用链路已跑通，`authentication` 返回 OpenID、`getHuaweiIDState` 判定为 AUTHORIZED，全程未出现 1001502002（应用未授权）或 1001500001（指纹校验失败）。这说明 app_id、client_id 与调试签名被账号服务接受。系统账号未登录时返回 1001502001，与预期一致。
+
+未修改版本号或签名材料。正式签名下的归属仍需在 release 包上复验。
+
+## 登录页入口
+
+登录页页脚用 Account Kit 官方组件 `LoginWithHuaweiIDButton` 渲染华为账号图标（`Style.ICON_BLACK` + `supportDarkMode`，`iconRadius` 18 对齐相邻 36vp 圆形图标按钮），与扫码、历史账号并排，下方一行说明文案。标识由系统绘制，应用不自绘、不改文案，避免违反按钮视觉规范。
+
+协议状态跟随页面的隐私勾选框：未勾选时控制器为 `NOT_ACCEPTED`，点击只触发 `onClickEvent`，由应用弹自己的隐私弹框；用户同意后置为 `ACCEPTED` 并调用 `continueLogin()` 续上这一次点击。已在设备上验证：未勾选点击不会发起华为登录，同意后直接完成授权并进入云同步页。
+
+登录成功只用于确认系统账号可用，本轮不持久化、不携带 OpenID 到恢复流程；云同步页仍自行验证当前账号。错误码按接入指南分支提示，日志只记录错误码，不记录 OpenID、authorizationCode 或 idToken。
+
+## DEBUG 快照写入口
+
+仅 DEBUG 构建在“华为云同步”页提供“生成测试快照”和“删除测试快照”，两者都先弹确认框。这是联调工具，不是同步协议的写入端。
+
+- 只写 `CloudDiagnosticProfiles` 的合成资料（example.com 保留域），不从 UserDatabase 投影；现有账号库不可直接复制成测试文件。
+- 写入顺序是 登录 → 校验当前账号 → 编码 → **再校验一次当前账号** → 落盘。签名之后账号若被切走，绝不能把旧身份的快照写进新账号的云目录。
+- 编码后先用读路径 `CloudRestoreProbe.decode` 自检，保证写出去的就是读得回来的，否则联调只会验出自己的编码 bug。
+- 就地 TRUNC 覆写，不留 `.tmp` 残骸；写一半失败留下的是读路径能识别的损坏文件，重跑即可修好。写完 fsync 并核对 size。
+- 删除只 `unlink` 那一个固定文件名，不递归、不跟随符号链接、不碰云目录里的其他内容。
+- 两个入口都复用同一个忙碌闸和会话代次，与读取探针互斥。
+
+## 固定诊断文件
+
+名称：cloudrs-account-profiles-v1.json，位于应用自己的 cloudFileDir 根目录。
+
+这是测试快照，独立于未来的多设备变更日志协议；不要拿它做整文件覆盖的正式同步。
+
+```json
+{
+  "schemaVersion": 1,
+  "ownerOpenId": "替换为该应用在当前系统账号下获得的真实OpenID",
+  "profiles": [
+    {
+      "schemaVersion": 1,
+      "siteUrl": "https://cloud.example.com",
+      "username": "test-user",
+      "displayName": "联调测试资料"
+    }
+  ]
+}
+```
+
+仅用无真实凭据的测试资料。OpenID 从受控联调环境获取，不加入源码、诊断日志或公开报告。现有账号数据库不可直接复制为测试文件。
+
+## 下一轮设备验收
+
+1. 确认设备装有华为云空间（`bm dump -a | grep clouddrive`），版本满足 6.0.0.300+；模拟器没有，直接跳过。
+2. 在两部受支持的真机登录同一华为账号，在 设置 → 云空间 里打开 Cloudrs 的同步开关。
+3. 设备 A 点“生成测试快照”，确认写入成功；再点“验证账号与云目录”，确认读回的条数与合成资料一致。
+4. 设备 B 点“验证账号与云目录”，确认能读到设备 A 写的快照并通过归属校验。
+5. 测试未登录、账号不一致、文件未缓存、无文件、损坏 UTF-8、超限、读取过程中切换账号或退后台。
+6. 验完在任一设备点“删除测试快照”收尾，别把诊断文件留在用户云空间里。
+7. 不支持或缺少服务配置时检查错误提示，不把编译成功视作服务开通成功。
+
+## 验证边界
+
+2026-09-16 Mate 70 Pro（ALN-AL80，API 24）上**写—读—删闭环已全部跑通**：
+
+| 步骤 | 结果 |
+|---|---|
+| 登录页官方按钮 → 协议门控 → 华为授权 → 进云同步页 | 通过，无二次登录 |
+| 生成测试快照 | 写入 2 条，`cloud_file_write → complete` |
+| 验证账号与云目录 | 读回 2 条，归属校验通过，`snapshot_validate → complete` |
+| 删除测试快照 | `cloud_file_delete → complete`，提示已删除 |
+| 删除后再次验证读取 | `cloud_file_read/file_open` 返回 13900002，符合预期 |
+
+全程未出现 1001502002（应用未授权）或 13900012（云目录不可写）。测试快照已清理，用户云空间没有残留诊断文件。
+
+另外顺带验证了生命周期护栏：锁屏使应用退到后台，`onApplicationBackground` 触发 `cancelProbe`，页面的诊断结果被清空，解锁回来不会展示过期结论。
+
+这同时证实了三件事：app_id / client_id / 调试签名被账号服务接受；该真机的端云协同可用；写路径的“写前再校验账号 + 写前用读路径自检”没有引入额外失败。
+
+2026-09-15 模拟器（API 24 phone）上已验证：官方登录按钮渲染与协议门控、Account Kit 取 OpenID、账号一致性校验、写入流程的登录与编码自检各阶段。
+
+**模拟器验不了端云协同。** 它装了 `com.huawei.hms.huaweiid`（所以账号能登），但**没有华为云空间**（真机上是 `com.huawei.hmos.clouddrive`）。表现为：`cloudFileDir` 能 stat 成、读不存在的文件返回 13900002，但写入返回 **13900012（EACCES）**。所以目录能 stat 成功**不等于**端云协同可用，别拿模拟器的读取结果当服务已开通的证据。
+
+适配指导里写明的前置条件也印证了这点：需要 HarmonyOS 6.0.0.115+、云空间 6.0.0.300+，并且要在 设置 → 云空间 里打开本应用的同步开关。
+
+仍未验证：**跨设备同步**（手上只有一台带云空间的真机，模拟器没有云空间，凑不齐两台）、文件缓存与 Location 状态流转、损坏 UTF-8 / 超限 / 读取途中切换账号或退后台等边界。这些边界都需要往云目录里放畸形文件，而 hdc 没有写权限，只能靠 DevEco Device File Browser 或再加临时的 DEBUG 构造入口。
+
+顺带记一个死路：`hdc shell` 只有 uid 2000，写不进应用云目录，`hdc file send` 同样被拒，`hdc shell -b <bundle>` 在这个版本没真进沙箱。手工塞测试文件只能用 DevEco Device File Browser——这也是加 DEBUG 写入口的直接原因：快照里的 ownerOpenId 必须等于本机账号的真实 OpenID，而代码刻意不记录也不展示它，手工根本拼不出能过归属校验的文件。
+
+依据：[端云文件协同适配指导](https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/app-cloud-sync-filesync) 与本机 SDK 的 AccountKit、authentication、Context、fileIo 接口声明。

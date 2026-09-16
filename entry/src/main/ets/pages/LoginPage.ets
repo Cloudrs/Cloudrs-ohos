@@ -13,6 +13,7 @@ import { ActiveAccount } from '../utils/ActiveAccount';
 import { AvatarUtil } from '../utils/AvatarUtil';
 import { UserSwitchSheet } from '../components/UserSwitchSheet';
 import scanBarcode from '@hms.core.scan.scanBarcode';
+import { LoginWithHuaweiIDButton, loginComponentManager } from '@kit.AccountKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CloudIconButton } from '../components/CloudIconButton';
 import AppLogger from '../utils/AppLogger';
@@ -33,6 +34,17 @@ function buildOtpIndexes(): number[] {
     indexes.push(index)
   }
   return indexes
+}
+
+/** Account Kit 登录按钮的错误码，取自华为账号登录接入指南 */
+enum HuaweiLoginErrorCode {
+  DUPLICATE_REQUEST = 1001500002,
+  NOT_LOGGED_IN = 1001502001,
+  NETWORK = 1001502005,
+  INTERNAL = 1001502009,
+  USER_CANCEL = 1001502012,
+  SYSTEM_SERVICE = 12300001,
+  AGREEMENT_NOT_ACCEPTED = 1005300001
 }
 
 class ScannedLoginData {
@@ -125,6 +137,7 @@ struct PrivacyConfirmDialog {
 @Component
 export struct LoginPage {
   routeParam?: LoginParam
+  showCloudRestoreEntry: boolean = true
   @StorageProp(Constant.CLOUD_COOKIE) cookie: string = '';
   @StorageProp(Constant.CLOUD_COOKIE_EXPIRES) cookieExpires: string = '';
   @StorageProp(Constant.WINDOW_WIDTH_VP) sheetLayoutWidth: number = 0;
@@ -155,10 +168,22 @@ export struct LoginPage {
   private readonly passwordInputId: string = 'loginPasswordInput'
   private scanShouldAutoLogin: boolean = false
   private pendingPrivacyAgree: (() => void) | undefined = undefined
+  private huaweiLoginController: loginComponentManager.LoginWithHuaweiIDButtonController =
+    new loginComponentManager.LoginWithHuaweiIDButtonController()
+      .onClickEvent((error: BusinessError, event: loginComponentManager.ClickEvent) => {
+        if (!error && event === loginComponentManager.ClickEvent.HUAWEI_ID_LOGIN_BUTTON) {
+          this.onHuaweiButtonTapped()
+        }
+      })
+      .onClickLoginWithHuaweiIDButton(
+        (error: BusinessError, credential: loginComponentManager.HuaweiIDCredential) => {
+          this.onHuaweiLoginResult(error, credential)
+        })
   private privacyDialogController: CustomDialogController = new CustomDialogController({
     builder: PrivacyConfirmDialog({
       onAgree: () => {
         this.privacyAccepted = true
+        this.syncHuaweiAgreement()
         const action = this.pendingPrivacyAgree
         this.pendingPrivacyAgree = undefined
         if (action) {
@@ -244,6 +269,7 @@ export struct LoginPage {
     }
     this.refreshActiveUser()
     this.prefillActiveUserForRelogin()
+    this.syncHuaweiAgreement()
   }
 
   private refreshActiveUser(): void {
@@ -357,6 +383,12 @@ export struct LoginPage {
         Column({ space: CloudThemeToken.loginFooterGap }) {
           // 扫描添加及历史账户
           this.buttonScanAndUsers()
+
+          if (this.showCloudRestoreEntry) {
+            Text('用华为账号恢复已保存的账号')
+              .fontSize(CloudThemeToken.loginPrivacyTextSize)
+              .fontColor(CloudThemeToken.textSecondary)
+          }
 
           // 隐私条款声明
           this.privacyText()
@@ -1166,6 +1198,19 @@ export struct LoginPage {
           this.showUserSwitchSheet = true
         }
       })
+
+      // 华为账号标识受品牌规范约束，只能用官方组件渲染，样式参数之外的外观不可改
+      if (this.showCloudRestoreEntry) {
+        LoginWithHuaweiIDButton({
+          params: {
+            style: loginComponentManager.Style.ICON_BLACK,
+            iconRadius: CloudThemeToken.loginFooterHuaweiIconRadius,
+            loginType: loginComponentManager.LoginType.ID,
+            supportDarkMode: true
+          },
+          controller: this.huaweiLoginController
+        })
+      }
     }
   }
 
@@ -1198,6 +1243,7 @@ export struct LoginPage {
         .margin({ right: CloudThemeToken.loginPrivacyCheckboxGap })
         .onChange((value: boolean) => {
           this.privacyAccepted = value
+          this.syncHuaweiAgreement()
         })
 
       Text($r('app.string.login_service_prefix'))
@@ -1205,6 +1251,7 @@ export struct LoginPage {
         .fontColor(CloudThemeToken.textSecondary)
         .onClick(() => {
           this.privacyAccepted = !this.privacyAccepted
+          this.syncHuaweiAgreement()
         })
 
       Hyperlink(Constant.PRIVACY_POLICY_URL, $r("app.string.hyperlink_app_privacy")) {
@@ -1241,6 +1288,59 @@ export struct LoginPage {
       this.showUserSwitchSheet = false
       CloudRouter.goAfterLogin(this.nextPage ?? Constant.HOME_PAGE)
     }
+  }
+
+  // 官方组件的协议状态必须跟着页面勾选框走，否则没勾选也能直接把登录发出去
+  private syncHuaweiAgreement(): void {
+    this.huaweiLoginController.setAgreementStatus(this.privacyAccepted
+      ? loginComponentManager.AgreementStatus.ACCEPTED
+      : loginComponentManager.AgreementStatus.NOT_ACCEPTED)
+  }
+
+  // 未勾选时组件不会发起登录，由应用弹自己的协议弹框，同意后再 continueLogin 续上这一次点击
+  private onHuaweiButtonTapped(): void {
+    if (this.privacyAccepted) {
+      return
+    }
+    this.requirePrivacyAccepted(() => {
+      this.huaweiLoginController.continueLogin((error: BusinessError) => {
+        if (error) {
+          AppLogger.error('LoginPage', `huawei continueLogin failed: ${error.code}`)
+        }
+      })
+    })
+  }
+
+  private onHuaweiLoginResult(error: BusinessError,
+    credential: loginComponentManager.HuaweiIDCredential): void {
+    if (error) {
+      // 不打印 openID、authorizationCode 与 idToken，只留错误码
+      AppLogger.error('LoginPage', `huawei id login failed: ${error.code}`)
+      if (error.code === HuaweiLoginErrorCode.AGREEMENT_NOT_ACCEPTED ||
+        error.code === HuaweiLoginErrorCode.USER_CANCEL ||
+        error.code === HuaweiLoginErrorCode.DUPLICATE_REQUEST) {
+        // 协议弹框与用户取消都已经有界面反馈，重复请求无需处理
+        return
+      }
+      if (error.code === HuaweiLoginErrorCode.NOT_LOGGED_IN) {
+        showToastTips('请先在系统设置中登录华为账号', ToastType.Warn)
+      } else if (error.code === HuaweiLoginErrorCode.NETWORK) {
+        showToastTips('网络异常，请稍后重试', ToastType.Error)
+      } else if (error.code === HuaweiLoginErrorCode.SYSTEM_SERVICE ||
+        error.code === HuaweiLoginErrorCode.INTERNAL) {
+        showToastTips('华为账号服务暂不可用，请稍后重试', ToastType.Error)
+      } else {
+        showToastTips('华为账号登录失败，仍可用站点地址登录', ToastType.Error)
+      }
+      return
+    }
+    if (!credential || typeof credential.openID !== 'string' || credential.openID.length === 0) {
+      showToastTips('未获取到华为账号标识', ToastType.Error)
+      return
+    }
+    // 本轮只确认系统账号已登录，不落库也不携带身份；恢复页会自行校验当前账号
+    AppLogger.info('LoginPage', 'huawei id login succeeded')
+    CloudRouter.push(Constant.CLOUD_SYNC_PAGE)
   }
 
   private requirePrivacyAccepted(onAgree: () => void): boolean {

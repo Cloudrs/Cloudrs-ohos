@@ -226,6 +226,10 @@ class Constant {
 
   ABOUT_PAGE = 'AboutPage'
 
+  CLOUD_SYNC_PAGE = 'CloudSyncPage'
+
+  RESTORED_ACCOUNT_LOGIN_PAGE = 'RestoredAccountLoginPage'
+
   PHOTO_LOCAL_PREVIEW_PAGE = 'PhotoLocalPreviewPage'
 
   ACCESS_INTERCEPTOR = 'AccessInterceptor'

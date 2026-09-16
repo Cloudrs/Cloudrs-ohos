@@ -4,6 +4,16 @@
     "type": "entry",
     "description": "$string:module_desc",
     "mainElement": "EntryAbility",
+    "metadata": [
+      {
+        "name": "app_id",
+        "value": "5765880207856084893"
+      },
+      {
+        "name": "client_id",
+        "value": "112699293"
+      }
+    ],
     "deviceTypes": [
       "phone",
       "tablet",

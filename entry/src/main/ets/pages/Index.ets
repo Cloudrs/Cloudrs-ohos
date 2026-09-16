@@ -10,6 +10,8 @@ import { ImagePreviewPage } from './ImagePreview';
 import { VideoPreviewPage } from './VideoPreview';
 import { TextPreviewPage } from './TextPreview';
 import { AboutPage } from './AboutPage';
+import { CloudSyncPage } from './CloudSyncPage';
+import { CommonTitle } from '../components/CommonTitle';
 import { FileSearchPage } from './FileSearchPage';
 import { PhotoLocalPreviewPage } from './PhotoLocalPreview';
 import { window } from '@kit.ArkUI';
@@ -34,6 +36,7 @@ struct Index {
   @State fileSearchParam: FileSearchParam = new FileSearchParam();
   @State photoLocalPreviewParam: PhotoLocalPreviewParam = new PhotoLocalPreviewParam([], 0, false);
   private startPageScheduled: boolean = false;
+  @State restoredAccountLoginParam: LoginParam = new LoginParam();
   private mainWindow: window.Window | undefined = undefined;
   private windowSizeListener: ((size: window.Size) => void) | undefined = undefined;
   private keyboardHeightListener: ((heightPx: number) => void) | undefined = undefined;
@@ -60,6 +63,8 @@ struct Index {
           this.fileSearchParam = param as FileSearchParam;
         } else if (pageUrl === Constant.PHOTO_LOCAL_PREVIEW_PAGE) {
           this.photoLocalPreviewParam = param as PhotoLocalPreviewParam;
+        } else if (pageUrl === Constant.RESTORED_ACCOUNT_LOGIN_PAGE) {
+          this.restoredAccountLoginParam = param as LoginParam;
         }
         if (pageUrl === Constant.FILE_SEARCH_PAGE) {
           this.fileSearchVisible = true;
@@ -369,6 +374,13 @@ struct Index {
           .combine(TransitionEffect.translate({ x: CloudThemeToken.iconBoxLg })
             .animation({ duration: CloudThemeToken.defaultAnimationDuration, curve: Curve.EaseOut })))
         .zIndex(CloudThemeToken.overlayZIndex)
+    } else if (this.overlayPage === Constant.CLOUD_SYNC_PAGE) {
+      CloudSyncPage()
+        .width('100%')
+        .height('100%')
+        .zIndex(CloudThemeToken.overlayZIndex)
+    } else if (this.overlayPage === Constant.RESTORED_ACCOUNT_LOGIN_PAGE) {
+      this.restoredLoginBuilder(this.restoredAccountLoginParam)
     } else if (this.overlayPage === Constant.ABOUT_PAGE) {
       AboutPage()
         .width('100%')
@@ -384,6 +396,19 @@ struct Index {
         .height('100%')
         .zIndex(CloudThemeToken.overlayZIndex)
     }
+  }
+
+  @Builder restoredLoginBuilder(param: LoginParam) {
+    Column() {
+      CommonTitle({ title: '登录恢复的账号' })
+      LoginPage({ routeParam: param, showCloudRestoreEntry: false })
+        .width('100%')
+        .layoutWeight(1)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(CloudThemeToken.background)
+    .zIndex(CloudThemeToken.overlayZIndex)
   }
 
   @Builder destinationBuilder(name: string, param: Object) {
@@ -430,6 +455,18 @@ struct Index {
       .onBackPressed(() => {
         return CloudRouter.interceptBack();
       })
+    } else if (name === Constant.CLOUD_SYNC_PAGE) {
+      NavDestination() {
+        CloudSyncPage()
+      }
+      .hideTitleBar(true)
+      .backgroundColor(CloudThemeToken.background)
+    } else if (name === Constant.RESTORED_ACCOUNT_LOGIN_PAGE) {
+      NavDestination() {
+        this.restoredLoginBuilder(param as LoginParam)
+      }
+      .hideTitleBar(true)
+      .backgroundColor(CloudThemeToken.background)
     } else if (name === Constant.ABOUT_PAGE) {
       NavDestination() {
         Stack() {

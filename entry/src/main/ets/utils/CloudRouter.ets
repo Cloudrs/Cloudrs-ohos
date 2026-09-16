@@ -5,6 +5,8 @@ import UserDatabase from '../model/UserDatabase';
 import UserPreferences from '../model/UserPreferences';
 import { DbUserInfo } from '../model/net/ApiTypes';
 import { LoginParam } from '../model/net/LoginParam';
+import { CloudAccountProfile } from '../model/cloudsync/CloudAccountProfile';
+import { CloudAccountLogin } from '../model/cloudsync/CloudAccountLogin';
 import { CloudApi } from '../model/net/CloudApi';
 import { CloudThemeToken } from '../model/CloudTheme';
 import { ActiveAccount } from './ActiveAccount';
@@ -146,6 +148,16 @@ export class CloudRouter {
     return CloudRouter.restoreCurrentSession(false);
   }
 
+  /** A fresh form above the sync page; cancellation leaves the current root and session intact. */
+  static loginRestoredAccount(profile: CloudAccountProfile): void {
+    try {
+      const param = CloudAccountLogin.createParam(profile);
+      CloudRouter.push(Constant.RESTORED_ACCOUNT_LOGIN_PAGE, param);
+    } catch (_) {
+      showToastTips('账号资料无效，请重新恢复', ToastType.Warn);
+    }
+  }
+
   /** 不弹任何提示的账号切换，调用方按结果自行决定文案（接续恢复用） */
   static switchToUserSilently(username: string, url?: string): UserSwitchResult {
     const dbUserInfo: DbUserInfo | null = UserDatabase.getUserInfo(username, url);
@@ -237,7 +249,8 @@ export class CloudRouter {
   }
 
   private static canOpen(pageUrl: string): boolean {
-    if (pageUrl === Constant.LOGIN_PAGE) {
+    if (pageUrl === Constant.LOGIN_PAGE || pageUrl === Constant.CLOUD_SYNC_PAGE ||
+      pageUrl === Constant.RESTORED_ACCOUNT_LOGIN_PAGE) {
       return true;
     }
     if (CloudRouter.restoreCurrentSession(true)) {

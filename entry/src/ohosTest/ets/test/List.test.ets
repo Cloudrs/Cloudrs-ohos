@@ -3,6 +3,8 @@ import photoBackupSettingsStoreTest from './PhotoBackupSettingsStore.test';
 import photoGalleryModelTest from './PhotoGalleryModel.test';
 import commonUtilTest from './CommonUtil.test';
 import textFileCodecTest from './TextFileCodec.test';
+import cloudSyncDataTest from '../../../test/CloudSyncData.test';
+import cloudRestoreProbeTest from '../../../test/CloudRestoreProbe.test';
 
 export default function testsuite() {
   abilityTest();
@@ -10,4 +12,6 @@ export default function testsuite() {
   photoGalleryModelTest();
   commonUtilTest();
   textFileCodecTest();
+  cloudSyncDataTest();
+  cloudRestoreProbeTest();
 }

@@ -1,6 +1,8 @@
 import { relationalStore } from '@kit.ArkData';
 import { DbUserInfo, UserInfo } from './net/ApiTypes';
 import AppLogger from '../utils/AppLogger';
+import { CloudSyncScheduler } from '../utils/cloudsync/CloudSyncScheduler';
+import { CloudAccountProfiles } from './cloudsync/CloudAccountProfile';
 
 class UserDatabase {
   rdbStore?: relationalStore.RdbStore
@@ -60,6 +62,9 @@ class UserDatabase {
       return -1
     }
 
+    // 先比对：insertUserInfo 也承担 token 续期与用户信息刷新，不能一律当成"账号列表变了"
+    const previous = this.getUserInfo(dbUserInfo.username, dbUserInfo.url)
+
     let id = -1
     try {
       id = this.rdbStore.insertSync(this.usersTable, {
@@ -81,6 +86,11 @@ class UserDatabase {
       return -1
     }
 
+    // 账号列表变了就排一次云同步。放在这里而不是各个调用点，是为了不漏——
+    // 登录、扫码添加、接续恢复都会走到这儿。
+    if (CloudAccountProfiles.isCloudVisibleChange(previous, dbUserInfo)) {
+      CloudSyncScheduler.markDirty(previous ? 'account-renamed' : 'account-added')
+    }
     return id
   }
 
@@ -230,6 +240,7 @@ class UserDatabase {
     }
     if (id > 0) {
       console.info('UserDatabase', `数据库删除用户${username}成功，个数:${id}`)
+      CloudSyncScheduler.markDirty('account-removed')
     }
     else {
       AppLogger.warn('UserDatabase', `数据库未查询到该用户${username}`)

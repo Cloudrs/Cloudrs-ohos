@@ -4,6 +4,7 @@ import cloudSyncStatusTextTest from './CloudSyncStatusText.test';
 import cloudPreferencesTest from './CloudPreferences.test';
 import cloudSyncRecordsTest from './CloudSyncRecords.test';
 import cloudDeletionLogTest from './CloudDeletionLog.test';
+import cloudSyncSchedulePolicyTest from './CloudSyncSchedulePolicy.test';
 
 export default function testsuite() {
   localUnitTest();
@@ -12,4 +13,5 @@ export default function testsuite() {
   cloudPreferencesTest();
   cloudSyncRecordsTest();
   cloudDeletionLogTest();
+  cloudSyncSchedulePolicyTest();
 }

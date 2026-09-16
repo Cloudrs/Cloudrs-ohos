@@ -28,6 +28,21 @@ export class CloudAccountProfiles {
     return CloudAccountProfiles.validate(profile);
   }
 
+  /**
+   * 写一条账号记录时，云端看得见的那几项（站点、用户名、昵称）是否真的变了。
+   *
+   * UserDatabase.insertUserInfo 不只用于"新增账号"：v4 token 每小时续期、
+   * 用户信息刷新、接续恢复都会走同一个写入口。凭据本来就不同步，
+   * 跟着它们排自动同步等于每小时白写一次云文件。
+   */
+  static isCloudVisibleChange(previous: DbUserInfo | null | undefined, next: DbUserInfo): boolean {
+    if (!previous) {
+      return true;
+    }
+    return previous.url !== next.url || previous.username !== next.username ||
+      (previous.userinfo?.nickname ?? '') !== (next.userinfo?.nickname ?? '');
+  }
+
   static validate(profile: CloudAccountProfile): CloudAccountProfile {
     if (!profile || typeof profile !== 'object' || profile.schemaVersion !== 1) {
       throw new Error('Unsupported account profile version');

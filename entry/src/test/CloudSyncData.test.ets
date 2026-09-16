@@ -11,6 +11,13 @@ function profile(site: string = 'https://cloud.example.com/sub', label: string =
   return { schemaVersion: 1, siteUrl: site, username: 'alice', displayName: label };
 }
 
+/** 只有 url/username/nickname 会被同步出去，其余字段都是本机凭据 */
+function user(nickname: string, cookie: string = 'cookie-1', refresh: string = 'refresh-1'): DbUserInfo {
+  return JSON.parse(`{"url":"https://cloud.example.com","username":"alice","password":"",` +
+    `"cookie":"${cookie}","expires":"e","refresh_token":"${refresh}",` +
+    `"userinfo":{"nickname":"${nickname}"}}`) as DbUserInfo;
+}
+
 function rejects(action: () => void): void {
   let rejected = false;
   try {
@@ -44,6 +51,21 @@ export default function cloudSyncDataTest() {
       expect(encoded.includes('userinfo')).assertFalse();
       expect(JSON.stringify(user)).assertEqual(original);
       expect(CloudAccountProfiles.decode(encoded)[0].displayName).assertEqual('Alice');
+    });
+    it('cloudVisibleChange_ignoresTokenRefresh', 0, () => {
+      // insertUserInfo 也承担 v4 token 每小时续期。凭据本来就不同步，
+      // 跟着它排自动同步等于每小时白写一次云文件
+      const before = user('Alice', 'cookie-1', 'refresh-1');
+      const afterRefresh = user('Alice', 'cookie-2', 'refresh-2');
+      expect(CloudAccountProfiles.isCloudVisibleChange(before, afterRefresh)).assertFalse();
+    });
+    it('cloudVisibleChange_catchesNewAccountAndRename', 0, () => {
+      expect(CloudAccountProfiles.isCloudVisibleChange(null, user('Alice'))).assertTrue();
+      expect(CloudAccountProfiles.isCloudVisibleChange(undefined, user('Alice'))).assertTrue();
+      // 昵称是同步出去的显示名，改了别的设备要跟上
+      expect(CloudAccountProfiles.isCloudVisibleChange(user('Alice'), user('Alicia'))).assertTrue();
+      // 昵称从无到有同样算变化：合并时空显示名会被有值的那条顶掉
+      expect(CloudAccountProfiles.isCloudVisibleChange(user(''), user('Alice'))).assertTrue();
     });
     it('decode_stripsUnexpectedFields', 0, () => {
       const document = '[{"schemaVersion":1,"siteUrl":"https://cloud.example.com",' +

@@ -10,6 +10,8 @@ import { CloudProfileStore } from '../model/cloudsync/CloudProfileStore';
 import { CloudDiagnosticProfiles } from '../model/cloudsync/CloudDiagnosticProfiles';
 import { CloudDeletionLog } from '../model/cloudsync/CloudDeletionLog';
 import { LocalAccountGateway } from '../utils/cloudsync/LocalAccountGateway';
+import { CloudSyncScheduler } from '../utils/cloudsync/CloudSyncScheduler';
+import { CloudSyncSchedulePolicy } from '../model/cloudsync/CloudSyncSchedulePolicy';
 import { CloudPreference } from '../model/cloudsync/CloudPreferencePolicy';
 import { LocalPreferenceGateway } from '../utils/cloudsync/LocalPreferenceGateway';
 import { CloudSyncCoordinator, CloudMergedState } from '../model/cloudsync/CloudSyncCoordinator';
@@ -37,11 +39,16 @@ export struct CloudSyncPage {
   /** 上次合并读到的设备数，用来说明"从几台设备拿到了数据" */
   @State private mergedDeviceCount: number = 0;
   private coordinator: CloudSyncCoordinator = new CloudSyncCoordinator();
+  @State private autoSyncEnabled: boolean = false;
   private pageGeneration: number = 0;
   private appContext?: common.ApplicationContext;
   private lifecycle: ApplicationStateChangeCallback = {
     onApplicationForeground: () => {},
-    onApplicationBackground: () => { this.cancelProbe(); }
+    onApplicationBackground: () => {
+      // 先把攒着的变更推出去再作废探针，否则退后台这一下变更就留到下次了
+      CloudSyncScheduler.flush('background');
+      this.cancelProbe();
+    }
   };
 
   aboutToAppear(): void {
@@ -57,6 +64,9 @@ export struct CloudSyncPage {
     }
     this.loadRestoredProfiles();
     this.observeCloudSync();
+    this.autoSyncEnabled = CloudSyncScheduler.isEnabled();
+    // 发布动作注入调度器，避免它反向依赖 UI 层
+    CloudSyncScheduler.bindPublisher(() => this.publishSnapshot(true));
   }
 
   /** 订阅真实同步状态。失败不提示：拿不到状态时胶囊保持"尚未同步"，不编造。 */
@@ -140,6 +150,7 @@ export struct CloudSyncPage {
   aboutToDisappear(): void {
     this.cancelProbe();
     this.syncService.unobserve();
+    CloudSyncScheduler.bindPublisher(undefined);
     try {
       this.appContext?.off('applicationStateChange', this.lifecycle);
     } catch (_) {}
@@ -269,13 +280,38 @@ export struct CloudSyncPage {
   }
 
   private async writeDiagnosticSnapshot(): Promise<void> {
-    if (!this.appContext) {
+    await this.publishSnapshot(false);
+  }
+
+  /**
+   * 手工制造一次"账号列表变了"，用来验证自动同步链路。
+   * 没有 Cloudreve 账号的设备走不到 UserDatabase 的增删，这条路径就没法在真机上验。
+   * 只记待发布标记，不碰账号库——本机数据一个字节都不动。
+   */
+  private simulateAccountChange(): void {
+    if (!DEBUG || this.probeBusy) {
+      return;
+    }
+    CloudSyncScheduler.markDirty('debug-simulated');
+    this.probeMessage = CloudSyncScheduler.isEnabled()
+      ? `已标记待发布，约 ${CloudSyncSchedulePolicy.DEBOUNCE_MS / 1000} 秒后自动发布一次。`
+      : '已标记待发布。自动同步是关的，打开开关或退到后台前不会发出去。';
+  }
+
+  /**
+   * 发布本机状态到自己那份云文件。silent=true 是自动同步走的路径：
+   * 不动页面的忙碌态和提示，失败抛给调度器记日志——变更还在本机，下次会再试。
+   */
+  private async publishSnapshot(silent: boolean): Promise<void> {
+    if (!silent && !this.appContext) {
       this.probeMessage = '无法监听账号验证期间的应用状态，请重新进入页面。';
       return;
     }
-    const generation = ++this.pageGeneration;
-    this.probeBusy = true;
-    this.probeMessage = '正在验证当前系统账号并写入测试快照…';
+    const generation = silent ? this.pageGeneration : ++this.pageGeneration;
+    if (!silent) {
+      this.probeBusy = true;
+      this.probeMessage = '正在验证当前系统账号并写入测试快照…';
+    }
     let stage: string = 'context';
     let store: CloudDeviceFileStore | undefined = undefined;
     try {
@@ -295,19 +331,27 @@ export struct CloudSyncPage {
         });
       // 墓碑已经进了自己那份云文件，本机不必再记；只清这次真发出去的那些
       CloudDeletionLog.clear(deletedKeys);
-      if (generation === this.pageGeneration) {
+      if (!silent) {
+        // 手动这一次已经全量写上去了，顺手清掉自动同步的待发布标记，免得退后台再发一遍
+        CloudSyncScheduler.notePublished();
+      }
+      if (!silent && generation === this.pageGeneration) {
         const source = local.length > 0 ? '本机账号' : '合成资料';
         const tomb = deletedKeys.length > 0 ? `，含 ${deletedKeys.length} 条删除墓碑` : '';
         this.probeMessage = `已写入本机设备文件：${count} 条账号记录（${source}）和 ` +
           `${preferences.length} 项配置${tomb}。记得点“触发端云同步”，否则文件只落在本地沙箱。`;
       }
     } catch (error) {
+      if (silent) {
+        // 自动同步失败交给调度器记日志，不打扰用户
+        throw error as Error;
+      }
       if (generation === this.pageGeneration) {
         this.probeMessage = this.describeFailure('CloudWriteProbe', error, stage, 'cloud_file_write',
           store?.diagnosticStage, '写入设备文件未完成。请检查账号服务配置与系统云同步开关。');
       }
     } finally {
-      if (generation === this.pageGeneration) {
+      if (!silent && generation === this.pageGeneration) {
         this.probeBusy = false;
       }
     }
@@ -692,6 +736,33 @@ export struct CloudSyncPage {
         .fontColor(CloudThemeToken.danger)
         .enabled(!this.probeBusy)
         .onClick(() => { this.confirmClearRestored(); })
+      Row({ space: CloudThemeToken.spacingCard }) {
+        Column({ space: CloudThemeToken.spacingTiny }) {
+          Text('账号变动后自动同步')
+            .fontSize(CloudThemeToken.textSizeSmallPlus)
+            .fontColor(CloudThemeToken.textPrimary)
+            .width('100%')
+          Text('默认关闭。云同步尚未开放，不打开就一个字节都不会自动上传。')
+            .fontSize(CloudThemeToken.textSizeSmall)
+            .fontColor(CloudThemeToken.textSecondary)
+            .width('100%')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+        Toggle({ type: ToggleType.Switch, isOn: this.autoSyncEnabled })
+          .selectedColor(CloudThemeToken.primary)
+          .onChange((isOn: boolean) => {
+            this.autoSyncEnabled = isOn;
+            CloudSyncScheduler.setEnabled(isOn);
+            this.probeMessage = isOn ? '自动同步已开启：账号增删后会延迟几秒发布一次。' : '自动同步已关闭。';
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      Button('模拟一次账号变动', { buttonStyle: ButtonStyleMode.NORMAL })
+        .width('100%')
+        .enabled(!this.probeBusy)
+        .onClick(() => { this.simulateAccountChange(); })
       Text('写进云目录只是落本地沙箱，系统受功耗管控未必立即上传。下面两个按钮用来主动触发同步、查快照到底上云没有。')
         .fontSize(CloudThemeToken.textSizeSmall)
         .fontColor(CloudThemeToken.textSecondary)

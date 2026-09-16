@@ -187,6 +187,28 @@ openID 只在 probe 内部流转，既不返回也不交给页面。文档里「
 
 注意设备 B 装 debug 包前需要卸载正式签名版本（`install provision type not same`），这会清掉那台设备上的账号数据，务必先确认。
 
+**2026-09-16 自动同步已验通（Mate 70 Pro）。** 账号增删后延迟发布一次，三条节流规则都在真机上量到了：
+
+| 场景 | 观测 |
+|---|---|
+| 标记变更 → 自动发布 | `dirty: debug-simulated` 15:47:28.118 → `published:` 15:47:36.382，间隔 **8.0s** = 防抖窗口 |
+| 刚发完又变更 | `dirty` 15:48:10.622 → `published: …-requeued` 15:48:42.858，排队三轮后发出，距上次发布 **34.5s ≥ 30s** 下限 |
+| 无变更时退到后台 | `MainAbility background` 之后**没有任何** `published:`，一个字节都没写 |
+| 开关默认态 | 全新安装后为关，关着时连退后台都不发 |
+
+验的时候踩出两个设计缺陷，已修：
+
+1. **`flush` 不看有没有待发布内容就发。** 每次退到后台都白写一次云文件，纯烧 FileSync 配额。改成待发布标记为空时直接跳过。
+2. **`markDirty` 在 publisher 没绑时直接丢弃。** 账号是在"我的"里删的，那会儿云同步页没开、publisher 没注入，这笔变更就永远发不出去了。改成标记落盘（`putCriticalSync`），页面下次打开时补发。
+
+判定逻辑抽到 `CloudSyncSchedulePolicy`（纯函数，分支全覆盖），定时器与存储留在 `CloudSyncScheduler`——理由和 `CloudDeletionLedger`/`CloudDeletionLog` 那次拆分一样：真正会出错的地方（时钟回拨导致永远发不出去、没变更也发）在真机上要么看不见要么复现不了。
+
+还有一个容易漏的坑：`UserDatabase.insertUserInfo` **不只用于"新增账号"**，v4 token 每小时续期、用户信息刷新、接续恢复都走同一个写入口。照"一律当账号变了"处理，自动同步会被 token 续期每小时唤醒一次，而凭据本来就不同步。现在只在云端可见的三项（站点、用户名、昵称）真的变了才排同步，判据是 `CloudAccountProfiles.isCloudVisibleChange`。
+
+**仍未用真实 Cloudreve 账号验过。** 两台测试设备的 `UserDatabase` 都是空的，走不到 `insertUserInfo`/`deleteUserInfo`，所以真机上的触发是靠 DEBUG 的"模拟一次账号变动"按钮（只写待发布标记，不碰账号库）。真实账号的增删→自动发布这一跳，要等有账号的设备上再验一次。
+
+已知限制：publisher 由云同步页注入，页面没开时发不出去，只能攒着。要做到全程后台自动同步，得先把 `publishSnapshot` 从页面里剥出来。
+
 仍未验证：文件缓存与 Location 状态流转（`CloudFileCache`）、损坏 UTF-8 / 超限 / 读取途中切换账号或退后台等边界。这些边界都需要往云目录里放畸形文件，而 hdc 没有写权限，只能靠 DevEco Device File Browser 或再加临时的 DEBUG 构造入口。
 
 顺带记一个死路：`hdc shell` 只有 uid 2000，写不进应用云目录，`hdc file send` 同样被拒，`hdc shell -b <bundle>` 在这个版本没真进沙箱。手工塞测试文件只能用 DevEco Device File Browser——这也是加 DEBUG 写入口的直接原因：快照里的 ownerOpenId 必须等于本机账号的真实 OpenID，而代码刻意不记录也不展示它，手工根本拼不出能过归属校验的文件。

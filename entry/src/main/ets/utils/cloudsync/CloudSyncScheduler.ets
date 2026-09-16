@@ -6,6 +6,7 @@ import {
   CloudSyncScheduleState
 } from '../../model/cloudsync/CloudSyncSchedulePolicy';
 import AppLogger from '../AppLogger';
+import { CloudSyncPublisher } from './CloudSyncPublisher';
 
 const TAG: string = 'CloudSyncScheduler';
 const REQUEUED_SUFFIX: string = '-requeued';
@@ -20,11 +21,11 @@ const REQUEUED_SUFFIX: string = '-requeued';
  *      所以发布之间必须有最小间隔。
  *   3. 账号增删可能连着来（批量删号），逐个发布既浪费又踩第 2 条，因此要防抖成一次。
  *
- * 待发布标记落盘，不放内存：账号是在"我的"里删的，那时云同步页没开、publisher 没绑，
- * 变更只能先记账，等页面下次打开或退后台时补发。进程被回收也不该把这笔账丢了。
+ * 待发布标记落盘，不放内存：账号可能是在"我的"里删的，进程随后被回收，
+ * 这笔账丢了这次删除就再也传不出去。
  *
- * 已知限制：真正干活的 publisher 是云同步页注入的，页面没开时发不出去，只能攒着。
- * 要做到"全程后台自动同步"，得先把 publishSnapshot 从页面里剥出来。
+ * 发布动作走 CloudSyncPublisher，不依赖任何页面——早先由云同步页注入 publisher，
+ * 结果是用户不停在那一页时自动同步根本不工作。
  */
 export class CloudSyncScheduler {
   private static readonly ENABLED_KEY: string = 'cloud_sync_auto_enabled';
@@ -33,8 +34,6 @@ export class CloudSyncScheduler {
   private static timer: number = -1;
   private static lastPublishAt: number = 0;
   private static publishing: boolean = false;
-  /** 由页面注入，避免这里反向依赖 UI 层 */
-  private static publisher?: () => Promise<void>;
 
   /** 用户是否明确打开过自动同步。默认 false，未开放期间不给任何隐式开启的路径。 */
   static isEnabled(): boolean {
@@ -46,6 +45,11 @@ export class CloudSyncScheduler {
     UserPreferences.putCriticalSync(Constant.USER_PREFERENCES, CloudSyncScheduler.ENABLED_KEY, enabled);
     if (!enabled) {
       CloudSyncScheduler.cancelTimer();
+      return;
+    }
+    if (CloudSyncScheduler.hasPending()) {
+      // 关着的时候攒下的变更，这会儿该补发了
+      CloudSyncScheduler.schedule('enabled-with-pending');
     }
   }
 
@@ -55,19 +59,12 @@ export class CloudSyncScheduler {
       CloudSyncScheduler.PENDING_KEY, false) as boolean === true;
   }
 
-  /**
-   * 注册真正干活的发布动作。传 undefined 注销，页面销毁时务必调用。
-   * 绑定时若有积压的变更，按防抖窗口补发一次。
-   */
-  static bindPublisher(publisher?: () => Promise<void>): void {
-    CloudSyncScheduler.publisher = publisher;
-    if (!publisher) {
-      CloudSyncScheduler.cancelTimer();
+  /** 启动时调用：上次进程留下的积压在这里补发，不必等用户再改一次账号。 */
+  static resumePending(): void {
+    if (!CloudSyncScheduler.isEnabled() || !CloudSyncScheduler.hasPending()) {
       return;
     }
-    if (CloudSyncScheduler.isEnabled() && CloudSyncScheduler.hasPending()) {
-      CloudSyncScheduler.schedule('pending-on-bind');
-    }
+    CloudSyncScheduler.schedule('pending-on-start');
   }
 
   /**
@@ -79,7 +76,7 @@ export class CloudSyncScheduler {
   static markDirty(reason: string): void {
     AppLogger.info(TAG, `dirty: ${reason}`);
     CloudSyncScheduler.setPending(true);
-    if (!CloudSyncScheduler.isEnabled() || !CloudSyncScheduler.publisher) {
+    if (!CloudSyncScheduler.isEnabled()) {
       return;
     }
     CloudSyncScheduler.schedule(reason);
@@ -113,8 +110,7 @@ export class CloudSyncScheduler {
   }
 
   private static async run(reason: string, force: boolean): Promise<void> {
-    const publisher = CloudSyncScheduler.publisher;
-    if (!publisher) {
+    if (!CloudSyncPublisher.isReady()) {
       return;
     }
     const state: CloudSyncScheduleState = {
@@ -137,7 +133,8 @@ export class CloudSyncScheduler {
     }
     CloudSyncScheduler.publishing = true;
     try {
-      await publisher();
+      // 自动发布绝不退回合成资料：本机没有账号就发空列表，不能把假账号写进用户云空间
+      await CloudSyncPublisher.publish({ allowDiagnosticProfiles: false });
       CloudSyncScheduler.lastPublishAt = Date.now();
       // 发布成功才清账；失败留着，下次触发会再试
       CloudSyncScheduler.setPending(false);

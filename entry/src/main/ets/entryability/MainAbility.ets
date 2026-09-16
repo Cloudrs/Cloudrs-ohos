@@ -13,6 +13,8 @@ import AppLogger from '../utils/AppLogger';
 import { CloudStatusBar } from '../utils/CloudStatusBar';
 import { StorageMigration } from '../utils/StorageMigration';
 import { ContinuationCenter } from '../utils/ContinuationCenter';
+import { CloudSyncPublisher } from '../utils/cloudsync/CloudSyncPublisher';
+import { CloudSyncScheduler } from '../utils/cloudsync/CloudSyncScheduler';
 import { VERSION_NAME } from 'BuildProfile';
 
 export default class MainAbility extends UIAbility {
@@ -36,6 +38,9 @@ export default class MainAbility extends UIAbility {
     if (deviceInfo.deviceType === '2in1') {
       CloudStatusBar.bindContext(this.context)
     }
+    // 自动同步的发布不该依赖某个页面开着，上下文在这里就注入。
+    // 补发积压得等 UserPreferences 就绪，放在 onWindowStageCreate 里
+    CloudSyncPublisher.bindContext(this.context)
     hilog.info(0x0000, 'testTag', '%{public}s', 'Ability onCreate');
   }
 
@@ -112,6 +117,9 @@ export default class MainAbility extends UIAbility {
       AvatarUtil.init(this.context)
       AppLogger.init(this.context)
       AppLogger.info('MainAbility', `app start, version=${VERSION_NAME}`)
+      // 必须在 UserPreferences.init 之后：待发布标记存在偏好里，
+      // 早一步读到的是默认值 false，上次进程留下的积压就被悄悄漏掉了
+      CloudSyncScheduler.resumePending()
       if (deviceInfo.deviceType === '2in1') {
         CloudStatusBar.register(this.context).catch((err: Error) => {
           AppLogger.error('MainAbility', `register status bar failed: ${err.message}`)
@@ -201,6 +209,8 @@ export default class MainAbility extends UIAbility {
   onBackground(): void {
     // Ability has back to background
     AppLockUtil.resetSession();
+    // 退后台是"再不写就没机会了"的时刻，攒着的变更现在推出去
+    CloudSyncScheduler.flush('background');
     AppLogger.info('MainAbility', 'background');
     hilog.info(0x0000, 'testTag', '%{public}s', 'Ability onBackground');
   }

@@ -207,7 +207,17 @@ openID 只在 probe 内部流转，既不返回也不交给页面。文档里「
 
 **仍未用真实 Cloudreve 账号验过。** 两台测试设备的 `UserDatabase` 都是空的，走不到 `insertUserInfo`/`deleteUserInfo`，所以真机上的触发是靠 DEBUG 的"模拟一次账号变动"按钮（只写待发布标记，不碰账号库）。真实账号的增删→自动发布这一跳，要等有账号的设备上再验一次。
 
-已知限制：publisher 由云同步页注入，页面没开时发不出去，只能攒着。要做到全程后台自动同步，得先把 `publishSnapshot` 从页面里剥出来。
+**2026-09-16 发布路径已从页面剥离。** `publishSnapshot` 搬进 `CloudSyncPublisher`，上下文由 `MainAbility.onCreate` 注入，退后台补发移到 `MainAbility.onBackground`。云同步页只剩忙碌态、结果文案和过期结论的丢弃。三条路径都在 Mate 70 Pro 上量过：
+
+| 场景 | 观测 |
+|---|---|
+| 标记变更后**立刻退出云同步页** | `dirty` 22:00:46.393 → `published` 22:00:54.694，页面已回到登录页。剥离前这里什么都不会发生 |
+| 标记后**杀进程**再启动 | 重启后 `published: pending-on-start` 22:03:14.799，距启动 8.5s。待发布标记跨进程存活 |
+| 无变更退到后台 | `MainAbility background` 之后零发布 |
+
+剥离时踩了一个初始化顺序的坑：`resumePending()` 一开始放在 `onCreate`，而 `UserPreferences.init` 在 `onWindowStageCreate` 里，读到的是默认值 false，积压被**静默漏掉**——日志里连一行都不会有。已挪到 `UserPreferences.init` 之后。这种问题单测看不见，只有真机上"杀进程再启动"才暴露。
+
+另外把合成资料的退路收紧成了显式开关：`CloudPublishOptions.allowDiagnosticProfiles` 只有 DEBUG 手动入口才传 true。自动发布在本机没有账号时发空列表，**绝不把 example.com 假账号悄悄写进用户云空间**。
 
 仍未验证：文件缓存与 Location 状态流转（`CloudFileCache`）、损坏 UTF-8 / 超限 / 读取途中切换账号或退后台等边界。这些边界都需要往云目录里放畸形文件，而 hdc 没有写权限，只能靠 DevEco Device File Browser 或再加临时的 DEBUG 构造入口。
 

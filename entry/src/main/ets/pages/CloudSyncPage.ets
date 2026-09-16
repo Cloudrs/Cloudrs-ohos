@@ -7,10 +7,8 @@ import { DEBUG } from 'BuildProfile';
 import { common, ApplicationStateChangeCallback } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CloudProfileStore } from '../model/cloudsync/CloudProfileStore';
-import { CloudDiagnosticProfiles } from '../model/cloudsync/CloudDiagnosticProfiles';
-import { CloudDeletionLog } from '../model/cloudsync/CloudDeletionLog';
-import { LocalAccountGateway } from '../utils/cloudsync/LocalAccountGateway';
 import { CloudSyncScheduler } from '../utils/cloudsync/CloudSyncScheduler';
+import { CloudSyncPublisher, CloudPublishTrace } from '../utils/cloudsync/CloudSyncPublisher';
 import { CloudSyncSchedulePolicy } from '../model/cloudsync/CloudSyncSchedulePolicy';
 import { CloudPreference } from '../model/cloudsync/CloudPreferencePolicy';
 import { LocalPreferenceGateway } from '../utils/cloudsync/LocalPreferenceGateway';
@@ -45,8 +43,7 @@ export struct CloudSyncPage {
   private lifecycle: ApplicationStateChangeCallback = {
     onApplicationForeground: () => {},
     onApplicationBackground: () => {
-      // 先把攒着的变更推出去再作废探针，否则退后台这一下变更就留到下次了
-      CloudSyncScheduler.flush('background');
+      // 攒着的变更由 MainAbility.onBackground 统一推出去，这里只作废页面上的过期结论
       this.cancelProbe();
     }
   };
@@ -65,8 +62,6 @@ export struct CloudSyncPage {
     this.loadRestoredProfiles();
     this.observeCloudSync();
     this.autoSyncEnabled = CloudSyncScheduler.isEnabled();
-    // 发布动作注入调度器，避免它反向依赖 UI 层
-    CloudSyncScheduler.bindPublisher(() => this.publishSnapshot(true));
   }
 
   /** 订阅真实同步状态。失败不提示：拿不到状态时胶囊保持"尚未同步"，不编造。 */
@@ -150,7 +145,6 @@ export struct CloudSyncPage {
   aboutToDisappear(): void {
     this.cancelProbe();
     this.syncService.unobserve();
-    CloudSyncScheduler.bindPublisher(undefined);
     try {
       this.appContext?.off('applicationStateChange', this.lifecycle);
     } catch (_) {}
@@ -280,7 +274,7 @@ export struct CloudSyncPage {
   }
 
   private async writeDiagnosticSnapshot(): Promise<void> {
-    await this.publishSnapshot(false);
+    await this.publishSnapshot();
   }
 
   /**
@@ -299,59 +293,37 @@ export struct CloudSyncPage {
   }
 
   /**
-   * 发布本机状态到自己那份云文件。silent=true 是自动同步走的路径：
-   * 不动页面的忙碌态和提示，失败抛给调度器记日志——变更还在本机，下次会再试。
+   * 手动发布本机状态到自己那份云文件。真正的发布在 CloudSyncPublisher 里，
+   * 这里只负责忙碌态、结果文案和过期结论的丢弃。
    */
-  private async publishSnapshot(silent: boolean): Promise<void> {
-    if (!silent && !this.appContext) {
+  private async publishSnapshot(): Promise<void> {
+    if (!this.appContext) {
       this.probeMessage = '无法监听账号验证期间的应用状态，请重新进入页面。';
       return;
     }
-    const generation = silent ? this.pageGeneration : ++this.pageGeneration;
-    if (!silent) {
-      this.probeBusy = true;
-      this.probeMessage = '正在验证当前系统账号并写入测试快照…';
-    }
-    let stage: string = 'context';
-    let store: CloudDeviceFileStore | undefined = undefined;
+    const generation = ++this.pageGeneration;
+    this.probeBusy = true;
+    this.probeMessage = '正在验证当前系统账号并写入测试快照…';
+    const trace: CloudPublishTrace = { stage: 'context' };
     try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      store = new CloudDeviceFileStore(context);
-      const preferences = new LocalPreferenceGateway(context).collect();
-      const deviceTag = CloudDeviceTag.current();
-      // 发布本机真实账号；一条都没有时退回合成资料，好让联调在未登录设备上也能走通
-      const local = LocalAccountGateway.collect();
-      const profiles = local.length > 0 ? local : CloudDiagnosticProfiles.build();
-      const deletedKeys = CloudDeletionLog.pending();
-      // 只写本机那一份文件，别的设备的文件一律不碰
-      const count = await this.coordinator.publish(new HuaweiCloudIdentity(context),
-        store, deviceTag, profiles, preferences, deletedKeys, (nextStage: string) => {
-          stage = nextStage;
-          appLogger.info('CloudWriteProbe', `stage=${stage}`);
-        });
-      // 墓碑已经进了自己那份云文件，本机不必再记；只清这次真发出去的那些
-      CloudDeletionLog.clear(deletedKeys);
-      if (!silent) {
-        // 手动这一次已经全量写上去了，顺手清掉自动同步的待发布标记，免得退后台再发一遍
-        CloudSyncScheduler.notePublished();
-      }
-      if (!silent && generation === this.pageGeneration) {
-        const source = local.length > 0 ? '本机账号' : '合成资料';
-        const tomb = deletedKeys.length > 0 ? `，含 ${deletedKeys.length} 条删除墓碑` : '';
-        this.probeMessage = `已写入本机设备文件：${count} 条账号记录（${source}）和 ` +
-          `${preferences.length} 项配置${tomb}。记得点“触发端云同步”，否则文件只落在本地沙箱。`;
+      // 手动入口允许在没有本机账号时发合成资料，好让联调在未登录设备上也走得通；
+      // 自动发布没有这个退路，免得把假账号悄悄写进用户云空间
+      const outcome = await CloudSyncPublisher.publish({ allowDiagnosticProfiles: true, trace: trace });
+      // 手动这一次已经把本机全量写上去了，顺手清掉待发布标记，免得退后台再发一遍
+      CloudSyncScheduler.notePublished();
+      if (generation === this.pageGeneration) {
+        const source = outcome.usedDiagnosticProfiles ? '合成资料' : '本机账号';
+        const tomb = outcome.tombstoneCount > 0 ? `，含 ${outcome.tombstoneCount} 条删除墓碑` : '';
+        this.probeMessage = `已写入本机设备文件：${outcome.profileCount} 条账号记录（${source}）和 ` +
+          `${outcome.preferenceCount} 项配置${tomb}。记得点“触发端云同步”，否则文件只落在本地沙箱。`;
       }
     } catch (error) {
-      if (silent) {
-        // 自动同步失败交给调度器记日志，不打扰用户
-        throw error as Error;
-      }
       if (generation === this.pageGeneration) {
-        this.probeMessage = this.describeFailure('CloudWriteProbe', error, stage, 'cloud_file_write',
-          store?.diagnosticStage, '写入设备文件未完成。请检查账号服务配置与系统云同步开关。');
+        this.probeMessage = this.describeFailure('CloudWriteProbe', error, trace.stage, 'cloud_file_write',
+          trace.storeStage, '写入设备文件未完成。请检查账号服务配置与系统云同步开关。');
       }
     } finally {
-      if (!silent && generation === this.pageGeneration) {
+      if (generation === this.pageGeneration) {
         this.probeBusy = false;
       }
     }

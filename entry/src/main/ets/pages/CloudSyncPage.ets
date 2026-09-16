@@ -12,6 +12,8 @@ import { CloudDiagnosticProfiles } from '../model/cloudsync/CloudDiagnosticProfi
 import { HuaweiCloudIdentity } from '../utils/cloudsync/HuaweiCloudIdentity';
 import { CloudProfileFileReader } from '../utils/cloudsync/CloudProfileFileReader';
 import { CloudProfileFileWriter } from '../utils/cloudsync/CloudProfileFileWriter';
+import { CloudFileSyncService, CloudSyncStatus } from '../utils/cloudsync/CloudFileSyncService';
+import { CloudSyncStatusText, CloudSyncDisplay, CloudSyncTone } from '../model/cloudsync/CloudSyncStatusText';
 import { showCloudConfirmDialog } from '../utils/CloudDialogUtil';
 import appLogger from '../utils/AppLogger';
 
@@ -25,6 +27,8 @@ export struct CloudSyncPage {
   private probe: CloudRestoreProbe = new CloudRestoreProbe();
   private profileStore: CloudProfileStore = new CloudProfileStore();
   private storeReady: boolean = false;
+  @State private syncDisplay: CloudSyncDisplay = { text: '尚未同步', tone: CloudSyncTone.IDLE };
+  private syncService: CloudFileSyncService = new CloudFileSyncService();
   private pageGeneration: number = 0;
   private appContext?: common.ApplicationContext;
   private lifecycle: ApplicationStateChangeCallback = {
@@ -44,6 +48,62 @@ export struct CloudSyncPage {
       this.appContext = undefined;
     }
     this.loadRestoredProfiles();
+    this.observeCloudSync();
+  }
+
+  /** 订阅真实同步状态。失败不提示：拿不到状态时胶囊保持"尚未同步"，不编造。 */
+  private observeCloudSync(): void {
+    try {
+      this.syncService.observe((status: CloudSyncStatus) => {
+        this.syncDisplay = CloudSyncStatusText.describe(status);
+      });
+    } catch (error) {
+      appLogger.info('CloudSync', `observe skipped code=${(error as BusinessError).code ?? 'none'}`);
+    }
+    this.syncService.refreshLastSyncTime().then((status: CloudSyncStatus) => {
+      this.syncDisplay = CloudSyncStatusText.describe(status);
+    }).catch(() => {});
+  }
+
+  private async triggerCloudSync(): Promise<void> {
+    if (!DEBUG || this.probeBusy) {
+      return;
+    }
+    this.probeBusy = true;
+    this.probeMessage = '正在触发端云同步…';
+    try {
+      const started = await this.syncService.start();
+      // 官方写明 start() 仅支持有限并发，高频调用会导致整机异常，所以这里节流而不是硬发
+      this.probeMessage = started ? '已触发同步，进度见上方状态。系统受网络、电量、温度管控，可能不会立即完成。' :
+        '刚触发过同步，请稍后再试。';
+      const status = await this.syncService.refreshLastSyncTime();
+      this.syncDisplay = CloudSyncStatusText.describe(status);
+    } catch (error) {
+      this.probeMessage = this.describeFailure('CloudSync', error, 'sync_start', 'sync_start',
+        undefined, '触发同步失败。');
+    } finally {
+      this.probeBusy = false;
+    }
+  }
+
+  /** 查那份固定快照到底上云没有——写成功不等于已同步 */
+  private async inspectSnapshotState(): Promise<void> {
+    if (!DEBUG || this.probeBusy) {
+      return;
+    }
+    this.probeBusy = true;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const path = await new CloudProfileFileWriter(context).path();
+      const state = CloudFileSyncService.fileState(path);
+      appLogger.info('CloudSync', `snapshot file state=${state}`);
+      this.probeMessage = `测试快照当前状态：${CloudSyncStatusText.describeFileState(state)}。`;
+    } catch (error) {
+      this.probeMessage = this.describeFailure('CloudSync', error, 'file_state', 'file_state',
+        undefined, '查询快照上云状态失败，通常是云目录里还没有这个文件。');
+    } finally {
+      this.probeBusy = false;
+    }
   }
 
   /** 进页面时把上次恢复的资料显示回来。失败一律静默：没登录华为账号时这里不该打扰用户。 */
@@ -71,6 +131,7 @@ export struct CloudSyncPage {
 
   aboutToDisappear(): void {
     this.cancelProbe();
+    this.syncService.unobserve();
     try {
       this.appContext?.off('applicationStateChange', this.lifecycle);
     } catch (_) {}
@@ -351,6 +412,19 @@ export struct CloudSyncPage {
     .backgroundColor(CloudThemeToken.background)
   }
 
+  private toneColor(tone: CloudSyncTone): ResourceColor {
+    if (tone === CloudSyncTone.FAILED) {
+      return CloudThemeToken.danger;
+    }
+    if (tone === CloudSyncTone.BUSY) {
+      return CloudThemeToken.primary;
+    }
+    if (tone === CloudSyncTone.DONE) {
+      return CloudThemeToken.settingIconPhotoBackupBackground;
+    }
+    return CloudThemeToken.textSecondary;
+  }
+
   @Builder private hero() {
     Column({ space: CloudThemeToken.spacingCard }) {
       Image($r('app.media.ic_icloud'))
@@ -377,8 +451,8 @@ export struct CloudSyncPage {
         Circle()
           .width(CloudThemeToken.cloudSyncStatusDotSize)
           .height(CloudThemeToken.cloudSyncStatusDotSize)
-          .fill(CloudThemeToken.textSecondary)
-        Text('未开通 · 尚未同步')
+          .fill(this.toneColor(this.syncDisplay.tone))
+        Text(this.syncDisplay.text)
           .fontSize(CloudThemeToken.textSizeSmall)
           .fontColor(CloudThemeToken.textSecondary)
       }
@@ -560,6 +634,20 @@ export struct CloudSyncPage {
         .fontColor(CloudThemeToken.danger)
         .enabled(!this.probeBusy)
         .onClick(() => { this.confirmClearRestored(); })
+      Text('写进云目录只是落本地沙箱，系统受功耗管控未必立即上传。下面两个按钮用来主动触发同步、查快照到底上云没有。')
+        .fontSize(CloudThemeToken.textSizeSmall)
+        .fontColor(CloudThemeToken.textSecondary)
+      Row({ space: CloudThemeToken.spacingCard }) {
+        Button('触发端云同步', { buttonStyle: ButtonStyleMode.NORMAL })
+          .layoutWeight(1)
+          .enabled(!this.probeBusy)
+          .onClick(() => { this.triggerCloudSync(); })
+        Button('查快照上云状态', { buttonStyle: ButtonStyleMode.NORMAL })
+          .layoutWeight(1)
+          .enabled(!this.probeBusy)
+          .onClick(() => { this.inspectSnapshotState(); })
+      }
+      .width('100%')
       if (this.probeMessage.length > 0) {
         Text(this.probeMessage)
           .fontSize(CloudThemeToken.textSizeSmall)

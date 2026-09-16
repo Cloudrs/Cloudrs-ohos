@@ -5,6 +5,7 @@ import commonUtilTest from './CommonUtil.test';
 import textFileCodecTest from './TextFileCodec.test';
 import cloudSyncDataTest from '../../../test/CloudSyncData.test';
 import cloudRestoreProbeTest from '../../../test/CloudRestoreProbe.test';
+import cloudSyncStatusTextTest from '../../../test/CloudSyncStatusText.test';
 
 export default function testsuite() {
   abilityTest();
@@ -14,4 +15,5 @@ export default function testsuite() {
   textFileCodecTest();
   cloudSyncDataTest();
   cloudRestoreProbeTest();
+  cloudSyncStatusTextTest();
 }

@@ -58,6 +58,28 @@ openID 只在 probe 内部流转，既不返回也不交给页面。文档里「
 
 列表同时验证了两条模型规则：同站不同子路径各算一条（`cloud.example.com` 与 `cloud.example.com/drive` 未被合并），空昵称回落显示用户名。
 
+## 同步侧：写进云目录 ≠ 已上云
+
+**这是本功能最容易踩的坑。** `fileIo` 写进 `cloudFileDir` 只是落本地沙箱；端云协同服务受网络、电量、温度管控，不保证何时上传，应用不接 `cloudSync` 就完全无从感知，也没有任何手段催促。
+
+2026-09-16 用 `getCoreFileSyncState` 实测了这条因果链：
+
+| 时刻 | FileState | 含义 |
+|---|---|---|
+| 写入 `complete` 之后立刻查 | 3 | `TO_BE_UPLOADED` — 待上传，**根本没上云** |
+| 调 `FileSync.start()` 之后再查 | 4 | `UPLOAD_SUCCESS` — 已上云 |
+
+在补上 `FileSync` 之前，所有"写入成功"的日志验证的都只是本地读写；单设备读回来一直是通的，因为读的就是本地那份，这个盲区被掩盖到第二台设备接入才暴露。
+
+`CloudFileSyncService` 封装同步侧：
+
+- 全程只持有一个 `FileSync` 实例——监听对象和触发对象必须一致，否则回调收不到
+- `start()` 有 5 秒节流。官方写明该接口仅支持有限并发，**调用频率过高会导致整机异常**，所以这里宁可挡下也不硬发
+- `getLastSyncTime()` 取不到时按"从未同步"处理，不编造时间
+- `CloudFileSyncService.fileState(path)` 查单文件上云状态，是区分"写成功"与"已同步"的唯一直接依据
+
+`CloudSyncStatusText` 把状态翻成人话，**停滞原因优先于状态**：正在上传但断网时显示「等待网络」而不是「正在上传…」，用户需要知道的是为什么不动。九种 ErrorType 各有各的说法，不退化成同一句。页面顶部状态胶囊消费这个结果，圆点颜色按 IDLE / BUSY / DONE / FAILED 取色。
+
 ## 固定诊断文件
 
 名称：cloudrs-account-profiles-v1.json，位于应用自己的 cloudFileDir 根目录。
@@ -115,7 +137,11 @@ openID 只在 probe 内部流转，既不返回也不交给页面。文档里「
 
 适配指导里写明的前置条件也印证了这点：需要 HarmonyOS 6.0.0.115+、云空间 6.0.0.300+，并且要在 设置 → 云空间 里打开本应用的同步开关。
 
-仍未验证：**跨设备同步**（手上只有一台带云空间的真机，模拟器没有云空间，凑不齐两台）、文件缓存与 Location 状态流转、损坏 UTF-8 / 超限 / 读取途中切换账号或退后台等边界。这些边界都需要往云目录里放畸形文件，而 hdc 没有写权限，只能靠 DevEco Device File Browser 或再加临时的 DEBUG 构造入口。
+**2026-09-16 跨设备同步已验通。** 设备 A（Mate 70 Pro，API 24）生成快照 → 触发同步 → 文件状态转为已上云；设备 B（MateBook HAD-W32，2in1，API 26）触发同步后「验证账号与云目录」读到 2 条，`CloudReadProbe stage=complete`。两台登录同一华为账号，云空间里 Cloudrs 的同步开关**装完即为开启，不需要手动打开**。
+
+注意设备 B 装 debug 包前需要卸载正式签名版本（`install provision type not same`），这会清掉那台设备上的账号数据，务必先确认。
+
+仍未验证：文件缓存与 Location 状态流转（`CloudFileCache`）、损坏 UTF-8 / 超限 / 读取途中切换账号或退后台等边界。这些边界都需要往云目录里放畸形文件，而 hdc 没有写权限，只能靠 DevEco Device File Browser 或再加临时的 DEBUG 构造入口。
 
 顺带记一个死路：`hdc shell` 只有 uid 2000，写不进应用云目录，`hdc file send` 同样被拒，`hdc shell -b <bundle>` 在这个版本没真进沙箱。手工塞测试文件只能用 DevEco Device File Browser——这也是加 DEBUG 写入口的直接原因：快照里的 ownerOpenId 必须等于本机账号的真实 OpenID，而代码刻意不记录也不展示它，手工根本拼不出能过归属校验的文件。
 

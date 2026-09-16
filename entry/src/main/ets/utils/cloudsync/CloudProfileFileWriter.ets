@@ -71,6 +71,11 @@ export class CloudProfileFileWriter implements CloudSnapshotWriter {
     }
   }
 
+  /** 诊断用：拿到那个固定文件的绝对路径，供查询它的上云状态 */
+  async path(): Promise<string> {
+    return this.resolvePath();
+  }
+
   private async resolvePath(): Promise<string> {
     this.diagnosticStage = 'cloud_directory';
     const root = this.context.cloudFileDir;

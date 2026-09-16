@@ -80,6 +80,21 @@ openID 只在 probe 内部流转，既不返回也不交给页面。文档里「
 
 `CloudSyncStatusText` 把状态翻成人话，**停滞原因优先于状态**：正在上传但断网时显示「等待网络」而不是「正在上传…」，用户需要知道的是为什么不动。九种 ErrorType 各有各的说法，不退化成同一句。页面顶部状态胶囊消费这个结果，圆点颜色按 IDLE / BUSY / DONE / FAILED 取色。
 
+## 配置导入导出
+
+快照结构加了可选的 `preferences` 字段。旧快照没有这个字段，解出来按空处理，**不能因此判定整份快照无效**。
+
+- 导出 `LocalPreferenceGateway.collect()`：读本机白名单配置，取不到或越界的项跳过，不用默认值凑数
+- 导入 `LocalPreferenceGateway.apply()`：单条失败不影响其余；排序方向先攒齐 Map 再一次性写，避免每条都触发一次 UI 刷新
+- 配置分两条存储路径，导入时各走各的：主题与编辑器偏好在 `UserPreferences`，文件视图与排序在 `AppStorage` + `PersistentStorage`
+- **主题最容易漏**：只写存储不改镜像键、不调 `setColorMode`，设置存下了但界面纹丝不动
+
+解码分两档：`decode` 严格（写入前自检用，任何不合法直接拒），`decodeLenient` 宽容（恢复侧用，云端可能是更新版本写的，带了本机还不认识的键，丢那一条而不是让整份快照作废）。
+
+**配置不自动应用。** `restoreProfiles` 只把 preferences 解出来交给调用方，覆盖本机设置必须用户点头——文档里「显式配置选择与默认值的区分」这笔欠债因此不必现在还：用户当场的确认就是显式意图，比猜"这个值是默认的还是他选的"可靠。
+
+2026-09-16 跨设备验证：设备 A 写入 2 条资料 + 9 项配置（主题、字号、换行、视图、排序、4 个排序方向）→ 触发同步 → 设备 B 恢复后 `preferences applied=9 skipped=0`。
+
 ## 固定诊断文件
 
 名称：cloudrs-account-profiles-v1.json，位于应用自己的 cloudFileDir 根目录。

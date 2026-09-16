@@ -1,4 +1,6 @@
 import { CloudAccountProfile, CloudAccountProfiles } from './CloudAccountProfile';
+import { CloudPreference } from './CloudPreferencePolicy';
+import { CloudPreferences } from './CloudPreferences';
 
 export interface CloudIdentityPort {
   signIn(): Promise<string>;
@@ -26,6 +28,20 @@ interface CloudProfileSnapshot {
   schemaVersion: number;
   ownerOpenId: string;
   profiles: CloudAccountProfile[];
+  /** 旧快照没有这个字段，解出来按空处理，不能因此判定整份快照无效 */
+  preferences?: CloudPreference[];
+}
+
+/** 解码结果。账号与配置分开返回，调用方各取所需。 */
+export interface CloudSnapshot {
+  profiles: CloudAccountProfile[];
+  preferences: CloudPreference[];
+}
+
+/** 恢复结果。账号已落库；配置只解出来交给调用方，**不在这里自动应用**。 */
+export interface CloudRestoreResult {
+  profiles: CloudAccountProfile[];
+  preferences: CloudPreference[];
 }
 
 /** Diagnostic snapshot only, not the future multi-writer operation log. */
@@ -52,12 +68,12 @@ export class CloudRestoreProbe {
     const document = await reader.read();
     this.assertActive(generation);
     onStage('snapshot_validate');
-    const profiles = CloudRestoreProbe.decode(document, openId);
+    const snapshot = CloudRestoreProbe.decode(document, openId);
     onStage('account_check_after');
     await identity.assertCurrent(openId);
     this.assertActive(generation);
     onStage('complete');
-    return profiles;
+    return snapshot.profiles;
   }
 
   /**
@@ -65,7 +81,7 @@ export class CloudRestoreProbe {
    * openID 只在方法内部流转，既不返回也不交给调用方，避免身份散进页面状态。
    */
   async restoreProfiles(identity: CloudIdentityPort, reader: CloudSnapshotReader, sink: CloudProfileSink,
-    onStage: (stage: string) => void = () => {}): Promise<CloudAccountProfile[]> {
+    onStage: (stage: string) => void = () => {}): Promise<CloudRestoreResult> {
     const generation = ++this.generation;
     onStage('huawei_login');
     const openId = await identity.signIn();
@@ -80,16 +96,17 @@ export class CloudRestoreProbe {
     const document = await reader.read();
     this.assertActive(generation);
     onStage('snapshot_validate');
-    const profiles = CloudRestoreProbe.decode(document, openId);
+    const snapshot = CloudRestoreProbe.decode(document, openId);
     onStage('account_check_after');
     // 落库前再确认一次：账号被切走时不能把上一个身份的资料并进新账号的分区
     await identity.assertCurrent(openId);
     this.assertActive(generation);
     onStage('profile_store');
-    const merged = sink.restore(openId, CloudAccountProfiles.encode(profiles));
+    const merged = sink.restore(openId, CloudAccountProfiles.encode(snapshot.profiles));
     this.assertActive(generation);
     onStage('complete');
-    return merged;
+    // 配置不在这里落地：覆盖本机设置必须经用户确认，交由调用方决定
+    return { profiles: merged, preferences: snapshot.preferences };
   }
 
   /** 读本机已恢复的资料，不碰云端。用于进页面时把上次的恢复结果显示回来。 */
@@ -125,7 +142,8 @@ export class CloudRestoreProbe {
 
   /** 写入前后都校验账号：签名后账号若被切走，绝不能把旧身份的快照写进新账号的云目录。 */
   async writeDiagnostic(identity: CloudIdentityPort, writer: CloudSnapshotWriter,
-    profiles: CloudAccountProfile[], onStage: (stage: string) => void = () => {}): Promise<number> {
+    profiles: CloudAccountProfile[], onStage: (stage: string) => void = () => {},
+    preferences: CloudPreference[] = []): Promise<number> {
     const generation = ++this.generation;
     onStage('huawei_login');
     const openId = await identity.signIn();
@@ -137,7 +155,7 @@ export class CloudRestoreProbe {
     await identity.assertCurrent(openId);
     this.assertActive(generation);
     onStage('snapshot_encode');
-    const document = CloudRestoreProbe.encode(profiles, openId);
+    const document = CloudRestoreProbe.encode(profiles, openId, preferences);
     // 用读路径自检一遍：写出去的必须是读得回来的，否则联调只会验出自己的编码 bug
     const checked = CloudRestoreProbe.decode(document, openId);
     onStage('account_check_after');
@@ -147,7 +165,7 @@ export class CloudRestoreProbe {
     await writer.write(document);
     this.assertActive(generation);
     onStage('complete');
-    return checked.length;
+    return checked.profiles.length;
   }
 
   /** 只删自己写的那个固定文件；返回它此前是否存在。 */
@@ -170,7 +188,8 @@ export class CloudRestoreProbe {
     return existed;
   }
 
-  static encode(profiles: CloudAccountProfile[], openId: string): string {
+  static encode(profiles: CloudAccountProfile[], openId: string,
+    preferences: CloudPreference[] = []): string {
     if (typeof openId !== 'string' || openId.length === 0 || openId.length > 256) {
       throw new Error('INVALID_HUAWEI_IDENTITY');
     }
@@ -178,7 +197,8 @@ export class CloudRestoreProbe {
       schemaVersion: 1,
       ownerOpenId: openId,
       // 走一遍 encode/decode，拿到的是校验并重建过的对象，调用方多塞的字段进不来
-      profiles: CloudAccountProfiles.decode(CloudAccountProfiles.encode(profiles))
+      profiles: CloudAccountProfiles.decode(CloudAccountProfiles.encode(profiles)),
+      preferences: CloudPreferences.decode(CloudPreferences.encode(preferences))
     };
     const document = JSON.stringify(snapshot);
     if (document.length > CloudAccountProfiles.MAX_DOCUMENT_LENGTH) {
@@ -187,7 +207,7 @@ export class CloudRestoreProbe {
     return document;
   }
 
-  static decode(document: string, openId: string): CloudAccountProfile[] {
+  static decode(document: string, openId: string): CloudSnapshot {
     if (typeof openId !== 'string' || openId.length === 0 || openId.length > 256) {
       throw new Error('INVALID_HUAWEI_IDENTITY');
     }
@@ -202,7 +222,11 @@ export class CloudRestoreProbe {
     if (!Array.isArray(snapshot.profiles)) {
       throw new Error('INVALID_PROFILE_SNAPSHOT');
     }
-    return CloudAccountProfiles.decode(JSON.stringify(snapshot.profiles));
+    return {
+      profiles: CloudAccountProfiles.decode(JSON.stringify(snapshot.profiles)),
+      // 配置走宽容解码：云端可能是更新版本写的，带了本机还不认识的键
+      preferences: CloudPreferences.decodeLenient(snapshot.preferences ?? [])
+    };
   }
 
   private assertActive(generation: number): void {

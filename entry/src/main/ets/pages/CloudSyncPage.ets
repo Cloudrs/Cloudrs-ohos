@@ -9,6 +9,9 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { CloudRestoreProbe } from '../model/cloudsync/CloudRestoreProbe';
 import { CloudProfileStore } from '../model/cloudsync/CloudProfileStore';
 import { CloudDiagnosticProfiles } from '../model/cloudsync/CloudDiagnosticProfiles';
+import { CloudRestoreResult } from '../model/cloudsync/CloudRestoreProbe';
+import { CloudPreference } from '../model/cloudsync/CloudPreferencePolicy';
+import { LocalPreferenceGateway } from '../utils/cloudsync/LocalPreferenceGateway';
 import { HuaweiCloudIdentity } from '../utils/cloudsync/HuaweiCloudIdentity';
 import { CloudProfileFileReader } from '../utils/cloudsync/CloudProfileFileReader';
 import { CloudProfileFileWriter } from '../utils/cloudsync/CloudProfileFileWriter';
@@ -29,6 +32,8 @@ export struct CloudSyncPage {
   private storeReady: boolean = false;
   @State private syncDisplay: CloudSyncDisplay = { text: '尚未同步', tone: CloudSyncTone.IDLE };
   private syncService: CloudFileSyncService = new CloudFileSyncService();
+  /** 云端解出来但尚未应用的配置：覆盖本机设置必须用户点头，不静默生效 */
+  @State private pendingPreferences: CloudPreference[] = [];
   private pageGeneration: number = 0;
   private appContext?: common.ApplicationContext;
   private lifecycle: ApplicationStateChangeCallback = {
@@ -270,14 +275,15 @@ export struct CloudSyncPage {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       writer = new CloudProfileFileWriter(context);
+      const preferences = new LocalPreferenceGateway(context).collect();
       const count = await this.probe.writeDiagnostic(new HuaweiCloudIdentity(context), writer,
         CloudDiagnosticProfiles.build(), (nextStage: string) => {
           stage = nextStage;
           appLogger.info('CloudWriteProbe', `stage=${stage}`);
-        });
+        }, preferences);
       if (generation === this.pageGeneration) {
-        this.probeMessage = `已写入 ${count} 条测试资料，归属为当前系统账号。现在可以点“验证账号与云目录”验证读取，` +
-          `或在另一台登录同一账号的设备上验证跨设备同步。`;
+        this.probeMessage = `已写入 ${count} 条测试资料和 ${preferences.length} 项本机配置，归属为当前系统账号。` +
+          `记得点“触发端云同步”，否则文件只落在本地沙箱。`;
       }
     } catch (error) {
       if (generation === this.pageGeneration) {
@@ -341,15 +347,20 @@ export struct CloudSyncPage {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       await this.requireProfileStore(context);
       reader = new CloudProfileFileReader(context);
-      const merged = await this.probe.restoreProfiles(new HuaweiCloudIdentity(context), reader,
-        this.profileStore, (nextStage: string) => {
+      const result: CloudRestoreResult = await this.probe.restoreProfiles(
+        new HuaweiCloudIdentity(context), reader, this.profileStore, (nextStage: string) => {
           stage = nextStage;
           appLogger.info('CloudRestore', `stage=${stage}`);
         });
       if (generation === this.pageGeneration) {
-        this.restoredProfiles = merged;
+        this.restoredProfiles = result.profiles;
+        this.pendingPreferences = result.preferences;
         // 只恢复站点与用户名，凭据不同步，所以每个账号仍要各自登录一次
-        this.probeMessage = `已恢复 ${merged.length} 个账号资料。凭据不会同步，请在“恢复的账号”里逐个登录。`;
+        const accounts = `已恢复 ${result.profiles.length} 个账号资料。凭据不会同步，请在“恢复的账号”里逐个登录。`;
+        this.probeMessage = result.preferences.length > 0 ?
+          `${accounts}
+另有 ${result.preferences.length} 项配置待应用，点“应用云端配置”确认后才会覆盖本机设置。` :
+          accounts;
       }
     } catch (error) {
       if (generation === this.pageGeneration) {
@@ -360,6 +371,35 @@ export struct CloudSyncPage {
       if (generation === this.pageGeneration) {
         this.probeBusy = false;
       }
+    }
+  }
+
+  private confirmApplyPreferences(): void {
+    if (!DEBUG || this.probeBusy || this.pendingPreferences.length === 0) {
+      return;
+    }
+    showCloudConfirmDialog(this.getUIContext(), {
+      title: '应用云端配置',
+      message: `将用云端的 ${this.pendingPreferences.length} 项配置覆盖本机的主题、文件视图、排序和编辑器偏好。` +
+        '账号和凭据不受影响。确认应用？',
+      confirmText: '应用',
+      onConfirm: () => { this.applyPendingPreferences(); }
+    });
+  }
+
+  private applyPendingPreferences(): void {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    try {
+      const applied = new LocalPreferenceGateway(context).apply(this.pendingPreferences);
+      const skipped = this.pendingPreferences.length - applied;
+      this.pendingPreferences = [];
+      appLogger.info('CloudRestore', `preferences applied=${applied} skipped=${skipped}`);
+      this.probeMessage = skipped > 0 ?
+        `已应用 ${applied} 项配置，跳过 ${skipped} 项本机不认识的。` :
+        `已应用 ${applied} 项配置。`;
+    } catch (error) {
+      this.probeMessage = this.describeFailure('CloudRestore', error, 'preference_apply', 'preference_apply',
+        undefined, '应用云端配置失败。');
     }
   }
 
@@ -637,6 +677,12 @@ export struct CloudSyncPage {
       Text('写进云目录只是落本地沙箱，系统受功耗管控未必立即上传。下面两个按钮用来主动触发同步、查快照到底上云没有。')
         .fontSize(CloudThemeToken.textSizeSmall)
         .fontColor(CloudThemeToken.textSecondary)
+      if (this.pendingPreferences.length > 0) {
+        Button(`应用云端配置（${this.pendingPreferences.length} 项）`, { buttonStyle: ButtonStyleMode.NORMAL })
+          .width('100%')
+          .enabled(!this.probeBusy)
+          .onClick(() => { this.confirmApplyPreferences(); })
+      }
       Row({ space: CloudThemeToken.spacingCard }) {
         Button('触发端云同步', { buttonStyle: ButtonStyleMode.NORMAL })
           .layoutWeight(1)

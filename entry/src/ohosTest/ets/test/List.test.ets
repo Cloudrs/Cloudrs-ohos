@@ -6,6 +6,7 @@ import textFileCodecTest from './TextFileCodec.test';
 import cloudSyncDataTest from '../../../test/CloudSyncData.test';
 import cloudRestoreProbeTest from '../../../test/CloudRestoreProbe.test';
 import cloudSyncStatusTextTest from '../../../test/CloudSyncStatusText.test';
+import cloudPreferencesTest from '../../../test/CloudPreferences.test';
 
 export default function testsuite() {
   abilityTest();
@@ -16,4 +17,5 @@ export default function testsuite() {
   cloudSyncDataTest();
   cloudRestoreProbeTest();
   cloudSyncStatusTextTest();
+  cloudPreferencesTest();
 }

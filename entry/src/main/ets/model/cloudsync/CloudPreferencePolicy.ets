@@ -8,6 +8,33 @@ export interface CloudPreference {
 
 /** Only explicitly selected portable preferences belong here, never an entire preferences dump. */
 export class CloudPreferencePolicy {
+  /** 排序方向在本机是一个 Map，线上拆成一条一条；前缀集中在这里，别再散着写字面量 */
+  static readonly SORT_DIRECTION_PREFIX: string = 'sortDirection.';
+
+  private static readonly SORT_DIRECTION_SUFFIX: Map<SortType, string> = new Map<SortType, string>([
+    [SortType.SORT_BY_TIME, 'time'],
+    [SortType.SORT_BY_TYPE, 'type'],
+    [SortType.SORT_BY_NAME, 'name'],
+    [SortType.SORT_BY_SIZE, 'size']
+  ]);
+
+  static sortDirectionKey(sort: SortType): string {
+    const suffix = CloudPreferencePolicy.SORT_DIRECTION_SUFFIX.get(sort);
+    if (!suffix) {
+      throw new Error('Unsupported sort type');
+    }
+    return `${CloudPreferencePolicy.SORT_DIRECTION_PREFIX}${suffix}`;
+  }
+
+  /** 认不出来的 key 返回 undefined，调用方据此跳过而不是猜一个排序类型 */
+  static sortTypeFromKey(key: string): SortType | undefined {
+    for (const entry of CloudPreferencePolicy.SORT_DIRECTION_SUFFIX.entries()) {
+      if (CloudPreferencePolicy.sortDirectionKey(entry[0]) === key) {
+        return entry[0];
+      }
+    }
+    return undefined;
+  }
   static sanitize(preference: CloudPreference): CloudPreference {
     if (!preference || typeof preference !== 'object' || typeof preference.key !== 'string') {
       throw new Error('Invalid preference');
@@ -34,8 +61,7 @@ export class CloudPreferencePolicy {
         break;
       default:
         // These wire keys represent entries of the local sort-direction Map, not storage keys.
-        valid = (preference.key === 'sortDirection.time' || preference.key === 'sortDirection.type' ||
-          preference.key === 'sortDirection.name' || preference.key === 'sortDirection.size') &&
+        valid = CloudPreferencePolicy.sortTypeFromKey(preference.key) !== undefined &&
           typeof value === 'boolean';
         break;
     }

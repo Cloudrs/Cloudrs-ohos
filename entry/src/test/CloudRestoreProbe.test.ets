@@ -135,7 +135,7 @@ export default function cloudRestoreProbeTest() {
       expect(identity.checks).assertEqual(2);
       expect(writer.writes).assertEqual(1);
       // 写出去的必须是读路径解得回来的
-      expect(CloudRestoreProbe.decode(writer.written, 'owner-a').length).assertEqual(1);
+      expect(CloudRestoreProbe.decode(writer.written, 'owner-a').profiles.length).assertEqual(1);
     });
     it('accountChangeBeforeWriteLeavesCloudUntouched', 0, async () => {
       const identity = new ProbeIdentity();
@@ -163,8 +163,8 @@ export default function cloudRestoreProbeTest() {
     it('restoreStoresUnderVerifiedOwnerAndStripsCredentials', 0, async () => {
       const identity = new ProbeIdentity();
       const sink = new ProbeSink();
-      const merged = await new CloudRestoreProbe().restoreProfiles(identity, new ProbeReader(), sink);
-      expect(merged.length).assertEqual(1);
+      const result = await new CloudRestoreProbe().restoreProfiles(identity, new ProbeReader(), sink);
+      expect(result.profiles.length).assertEqual(1);
       // ownerScope 只能来自已验证身份，不能来自下载下来的文档
       expect(sink.ownerScope).assertEqual('owner-a');
       expect(identity.checks).assertEqual(2);

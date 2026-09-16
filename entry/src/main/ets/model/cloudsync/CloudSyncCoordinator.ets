@@ -1,8 +1,8 @@
-import { CloudAccountProfile } from './CloudAccountProfile';
+import { CloudAccountProfile, CloudAccountProfiles } from './CloudAccountProfile';
 import { CloudPreference } from './CloudPreferencePolicy';
 import { CloudDeviceSnapshot, CloudDeviceSnapshots } from './CloudDeviceSnapshot';
 import { CloudProfileRecord, CloudPreferenceRecord, CloudSyncRecords } from './CloudSyncRecords';
-import { CloudIdentityPort } from './CloudRestoreProbe';
+import { CloudIdentityPort, CloudProfileSink } from './CloudSyncPorts';
 
 /** 云目录里的多设备文件。实现见 utils/cloudsync/CloudDeviceFileStore。 */
 export interface CloudDeviceStore {
@@ -37,7 +37,8 @@ export class CloudSyncCoordinator {
 
   /** 合并读取。单份文件坏掉只跳过它，不让一份坏文件毁掉整次恢复。 */
   async mergeAll(identity: CloudIdentityPort, store: CloudDeviceStore,
-    onStage: (stage: string) => void = () => {}): Promise<CloudMergedState> {
+    onStage: (stage: string) => void = () => {},
+    sink?: CloudProfileSink): Promise<CloudMergedState> {
     const generation = ++this.generation;
     onStage('huawei_login');
     const openId = await identity.signIn();
@@ -68,12 +69,20 @@ export class CloudSyncCoordinator {
     }
     const mergedProfiles = CloudSyncRecords.mergeProfiles(profileGroups);
     const mergedPreferences = CloudSyncRecords.mergePreferences(preferenceGroups);
+    const live = CloudSyncRecords.liveProfiles(mergedProfiles);
     onStage('account_check_after');
+    // 落库前再确认一次账号：被切走时不能把上一个身份的资料并进新账号的分区
     await identity.assertCurrent(openId);
     this.assertActive(generation);
+    if (sink) {
+      onStage('profile_store');
+      // ownerScope 用已验证的 openID，只在这里流转，不交给调用方
+      sink.restore(openId, CloudAccountProfiles.encode(live));
+      this.assertActive(generation);
+    }
     onStage('complete');
     return {
-      profiles: CloudSyncRecords.liveProfiles(mergedProfiles),
+      profiles: live,
       preferences: CloudSyncRecords.livePreferences(mergedPreferences),
       deviceCount: deviceCount
     };
@@ -221,6 +230,37 @@ export class CloudSyncCoordinator {
       // 自己上一版损坏或归属变了：当作没有，从头写一份新的
       return undefined;
     }
+  }
+
+  /** 读本机已合并的资料，不碰云端。进页面时把上次结果显示回来用。 */
+  async listRestored(identity: CloudIdentityPort, sink: CloudProfileSink): Promise<CloudAccountProfile[]> {
+    const generation = ++this.generation;
+    const openId = await identity.signIn();
+    this.assertActive(generation);
+    if (typeof openId !== 'string' || openId.length === 0 || openId.length > 256) {
+      throw new Error('INVALID_HUAWEI_IDENTITY');
+    }
+    await identity.assertCurrent(openId);
+    this.assertActive(generation);
+    const profiles = sink.list(openId);
+    this.assertActive(generation);
+    return profiles;
+  }
+
+  /** 清空当前身份名下的本机资料，返回删掉的条数。不碰云端，也不碰别的 owner 分区。 */
+  async clearRestored(identity: CloudIdentityPort, sink: CloudProfileSink): Promise<number> {
+    const generation = ++this.generation;
+    const openId = await identity.signIn();
+    this.assertActive(generation);
+    if (typeof openId !== 'string' || openId.length === 0 || openId.length > 256) {
+      throw new Error('INVALID_HUAWEI_IDENTITY');
+    }
+    // 删之前确认账号没变，否则会清掉另一个华为账号名下的资料
+    await identity.assertCurrent(openId);
+    this.assertActive(generation);
+    const removed = sink.clear(openId);
+    this.assertActive(generation);
+    return removed;
   }
 
   private assertActive(generation: number): void {

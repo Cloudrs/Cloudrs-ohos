@@ -6,15 +6,14 @@ import Constant from '../model/Constant';
 import { DEBUG } from 'BuildProfile';
 import { common, ApplicationStateChangeCallback } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { CloudRestoreProbe } from '../model/cloudsync/CloudRestoreProbe';
 import { CloudProfileStore } from '../model/cloudsync/CloudProfileStore';
 import { CloudDiagnosticProfiles } from '../model/cloudsync/CloudDiagnosticProfiles';
-import { CloudRestoreResult } from '../model/cloudsync/CloudRestoreProbe';
 import { CloudPreference } from '../model/cloudsync/CloudPreferencePolicy';
 import { LocalPreferenceGateway } from '../utils/cloudsync/LocalPreferenceGateway';
+import { CloudSyncCoordinator, CloudMergedState } from '../model/cloudsync/CloudSyncCoordinator';
+import { CloudDeviceFileStore } from '../utils/cloudsync/CloudDeviceFileStore';
+import { CloudDeviceTag } from '../utils/cloudsync/CloudDeviceTag';
 import { HuaweiCloudIdentity } from '../utils/cloudsync/HuaweiCloudIdentity';
-import { CloudProfileFileReader } from '../utils/cloudsync/CloudProfileFileReader';
-import { CloudProfileFileWriter } from '../utils/cloudsync/CloudProfileFileWriter';
 import { CloudFileSyncService, CloudSyncStatus } from '../utils/cloudsync/CloudFileSyncService';
 import { CloudSyncStatusText, CloudSyncDisplay, CloudSyncTone } from '../model/cloudsync/CloudSyncStatusText';
 import { showCloudConfirmDialog } from '../utils/CloudDialogUtil';
@@ -27,13 +26,15 @@ export struct CloudSyncPage {
   @State private restoredProfiles: CloudAccountProfile[] = [];
   @State private probeBusy: boolean = false;
   @State private probeMessage: string = '';
-  private probe: CloudRestoreProbe = new CloudRestoreProbe();
   private profileStore: CloudProfileStore = new CloudProfileStore();
   private storeReady: boolean = false;
   @State private syncDisplay: CloudSyncDisplay = { text: '尚未同步', tone: CloudSyncTone.IDLE };
   private syncService: CloudFileSyncService = new CloudFileSyncService();
   /** 云端解出来但尚未应用的配置：覆盖本机设置必须用户点头，不静默生效 */
   @State private pendingPreferences: CloudPreference[] = [];
+  /** 上次合并读到的设备数，用来说明"从几台设备拿到了数据" */
+  @State private mergedDeviceCount: number = 0;
+  private coordinator: CloudSyncCoordinator = new CloudSyncCoordinator();
   private pageGeneration: number = 0;
   private appContext?: common.ApplicationContext;
   private lifecycle: ApplicationStateChangeCallback = {
@@ -99,7 +100,7 @@ export struct CloudSyncPage {
     this.probeBusy = true;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const path = await new CloudProfileFileWriter(context).path();
+      const path = await new CloudDeviceFileStore(context).ownFilePath(CloudDeviceTag.current());
       const state = CloudFileSyncService.fileState(path);
       appLogger.info('CloudSync', `snapshot file state=${state}`);
       this.probeMessage = `测试快照当前状态：${CloudSyncStatusText.describeFileState(state)}。`;
@@ -117,7 +118,7 @@ export struct CloudSyncPage {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       await this.requireProfileStore(context);
-      const profiles = await this.probe.listRestored(new HuaweiCloudIdentity(context), this.profileStore);
+      const profiles = await this.coordinator.listRestored(new HuaweiCloudIdentity(context), this.profileStore);
       if (generation === this.pageGeneration) {
         this.restoredProfiles = profiles;
       }
@@ -145,7 +146,7 @@ export struct CloudSyncPage {
 
   private cancelProbe(): void {
     this.pageGeneration++;
-    this.probe.invalidate();
+    this.coordinator.invalidate();
     this.probeBusy = false;
     this.probeMessage = '';
   }
@@ -162,21 +163,24 @@ export struct CloudSyncPage {
     this.probeBusy = true;
     this.probeMessage = '正在验证当前系统账号并读取应用云目录…';
     let stage: string = 'context';
-    let reader: CloudProfileFileReader | undefined = undefined;
+    let store: CloudDeviceFileStore | undefined = undefined;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      reader = new CloudProfileFileReader(context);
-      const profiles = await this.probe.read(new HuaweiCloudIdentity(context), reader, (nextStage: string) => {
-        stage = nextStage;
-        appLogger.info('CloudReadProbe', `stage=${stage}`);
-      });
+      store = new CloudDeviceFileStore(context);
+      // 不传 sink：只读合并，不落库也不上传
+      const merged = await this.coordinator.mergeAll(new HuaweiCloudIdentity(context), store,
+        (nextStage: string) => {
+          stage = nextStage;
+          appLogger.info('CloudReadProbe', `stage=${stage}`);
+        });
       if (generation === this.pageGeneration) {
-        this.probeMessage = `已验证读取 ${profiles.length} 个账号资料，未导入本机账号，也未上传任何数据。`;
+        this.probeMessage = `已从 ${merged.deviceCount} 台设备读到 ${merged.profiles.length} 个账号资料，` +
+          `未导入本机账号，也未上传任何数据。`;
       }
     } catch (error) {
       if (generation === this.pageGeneration) {
         const code = (error as BusinessError).code;
-        const location = stage === 'cloud_file_read' ? `${stage}/${reader?.diagnosticStage}` : stage;
+        const location = stage === 'cloud_file_read' ? `${stage}/${store?.diagnosticStage}` : stage;
         // Only fixed stage names and numeric codes: never log identity, tokens or snapshot contents.
         const safeCode = typeof code === 'number' ? `${code}` : 'none';
         appLogger.error('CloudReadProbe', `failed stage=${location} code=${safeCode}`);
@@ -184,8 +188,8 @@ export struct CloudSyncPage {
           code === 1001502002 ? '应用尚未获得华为账号服务权限，请完成开发者平台配置。' :
           '只读验证未完成。请检查账号服务配置、系统云同步开关以及云端测试资料是否可读取。';
         if (stage === 'cloud_file_read' && code === 13900002) {
-          this.probeMessage = reader?.diagnosticStage === 'file_open' ?
-            '华为账号验证通过，应用云目录可访问，但未找到测试资料。点“生成测试快照”写一份，再回来验证读取。' :
+          this.probeMessage = store?.diagnosticStage === 'file_open' ?
+            '华为账号验证通过，应用云目录可访问，但未找到任何设备文件。点“生成测试快照”写一份，再回来验证读取。' :
             '华为账号验证通过，但应用云目录不存在。请检查系统云同步开关及应用云空间服务配置。';
         }
         this.probeMessage += `\n诊断阶段：${location}，错误码：${safeCode}`;
@@ -232,7 +236,7 @@ export struct CloudSyncPage {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       await this.requireProfileStore(context);
-      const removed = await this.probe.clearRestored(new HuaweiCloudIdentity(context), this.profileStore);
+      const removed = await this.coordinator.clearRestored(new HuaweiCloudIdentity(context), this.profileStore);
       if (generation === this.pageGeneration) {
         this.restoredProfiles = [];
         this.probeMessage = removed > 0 ? `已清空 ${removed} 条本机恢复资料，云端快照未受影响。` :
@@ -271,24 +275,27 @@ export struct CloudSyncPage {
     this.probeBusy = true;
     this.probeMessage = '正在验证当前系统账号并写入测试快照…';
     let stage: string = 'context';
-    let writer: CloudProfileFileWriter | undefined = undefined;
+    let store: CloudDeviceFileStore | undefined = undefined;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      writer = new CloudProfileFileWriter(context);
+      store = new CloudDeviceFileStore(context);
       const preferences = new LocalPreferenceGateway(context).collect();
-      const count = await this.probe.writeDiagnostic(new HuaweiCloudIdentity(context), writer,
-        CloudDiagnosticProfiles.build(), (nextStage: string) => {
+      const deviceTag = CloudDeviceTag.current();
+      // 只写本机那一份文件，别的设备的文件一律不碰
+      const count = await this.coordinator.publish(new HuaweiCloudIdentity(context),
+        store, deviceTag, CloudDiagnosticProfiles.build(),
+        preferences, [], (nextStage: string) => {
           stage = nextStage;
           appLogger.info('CloudWriteProbe', `stage=${stage}`);
-        }, preferences);
+        });
       if (generation === this.pageGeneration) {
-        this.probeMessage = `已写入 ${count} 条测试资料和 ${preferences.length} 项本机配置，归属为当前系统账号。` +
+        this.probeMessage = `已写入本机设备文件：${count} 条账号记录和 ${preferences.length} 项配置。` +
           `记得点“触发端云同步”，否则文件只落在本地沙箱。`;
       }
     } catch (error) {
       if (generation === this.pageGeneration) {
         this.probeMessage = this.describeFailure('CloudWriteProbe', error, stage, 'cloud_file_write',
-          writer?.diagnosticStage, '写入测试快照未完成。请检查账号服务配置与系统云同步开关。');
+          store?.diagnosticStage, '写入设备文件未完成。请检查账号服务配置与系统云同步开关。');
       }
     } finally {
       if (generation === this.pageGeneration) {
@@ -306,22 +313,21 @@ export struct CloudSyncPage {
     this.probeBusy = true;
     this.probeMessage = '正在验证当前系统账号并删除测试快照…';
     let stage: string = 'context';
-    let writer: CloudProfileFileWriter | undefined = undefined;
+    let store: CloudDeviceFileStore | undefined = undefined;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      writer = new CloudProfileFileWriter(context);
-      const existed = await this.probe.removeDiagnostic(new HuaweiCloudIdentity(context), writer,
-        (nextStage: string) => {
-          stage = nextStage;
-          appLogger.info('CloudWriteProbe', `stage=${stage}`);
-        });
+      store = new CloudDeviceFileStore(context);
+      stage = 'cloud_file_delete';
+      // 只删本机那一份，别的设备的文件不碰——那台设备可能只是还没开机
+      const existed = await this.coordinator.withdraw(new HuaweiCloudIdentity(context), store,
+        CloudDeviceTag.current());
       if (generation === this.pageGeneration) {
-        this.probeMessage = existed ? '测试快照已删除，云目录恢复到没有诊断文件的状态。' : '云目录里本来就没有测试快照。';
+        this.probeMessage = existed ? '本机设备文件已删除，别的设备的文件未受影响。' : '云目录里本来就没有本机的设备文件。';
       }
     } catch (error) {
       if (generation === this.pageGeneration) {
         this.probeMessage = this.describeFailure('CloudWriteProbe', error, stage, 'cloud_file_delete',
-          writer?.diagnosticStage, '删除测试快照未完成。');
+          store?.diagnosticStage, '删除本机设备文件未完成。');
       }
     } finally {
       if (generation === this.pageGeneration) {
@@ -342,30 +348,33 @@ export struct CloudSyncPage {
     this.probeBusy = true;
     this.probeMessage = '正在读取云端快照并合并到本机资料…';
     let stage: string = 'context';
-    let reader: CloudProfileFileReader | undefined = undefined;
+    let store: CloudDeviceFileStore | undefined = undefined;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       await this.requireProfileStore(context);
-      reader = new CloudProfileFileReader(context);
-      const result: CloudRestoreResult = await this.probe.restoreProfiles(
-        new HuaweiCloudIdentity(context), reader, this.profileStore, (nextStage: string) => {
+      store = new CloudDeviceFileStore(context);
+      // 枚举所有设备的文件再合并：新设备或重装后，数据正是从别的设备那份文件里来的
+      const merged: CloudMergedState = await this.coordinator.mergeAll(
+        new HuaweiCloudIdentity(context), store, (nextStage: string) => {
           stage = nextStage;
           appLogger.info('CloudRestore', `stage=${stage}`);
-        });
+        }, this.profileStore);
       if (generation === this.pageGeneration) {
-        this.restoredProfiles = result.profiles;
-        this.pendingPreferences = result.preferences;
+        this.restoredProfiles = merged.profiles;
+        this.pendingPreferences = merged.preferences;
+        this.mergedDeviceCount = merged.deviceCount;
         // 只恢复站点与用户名，凭据不同步，所以每个账号仍要各自登录一次
-        const accounts = `已恢复 ${result.profiles.length} 个账号资料。凭据不会同步，请在“恢复的账号”里逐个登录。`;
-        this.probeMessage = result.preferences.length > 0 ?
+        const accounts = `已从 ${merged.deviceCount} 台设备合并出 ${merged.profiles.length} 个账号资料。` +
+          `凭据不会同步，请在“恢复的账号”里逐个登录。`;
+        this.probeMessage = merged.preferences.length > 0 ?
           `${accounts}
-另有 ${result.preferences.length} 项配置待应用，点“应用云端配置”确认后才会覆盖本机设置。` :
+另有 ${merged.preferences.length} 项配置待应用，点“应用云端配置”确认后才会覆盖本机设置。` :
           accounts;
       }
     } catch (error) {
       if (generation === this.pageGeneration) {
         this.probeMessage = this.describeFailure('CloudRestore', error, stage, 'cloud_file_read',
-          reader?.diagnosticStage, '恢复未完成。云端没有可用快照时请先生成测试快照，或检查系统云同步开关。');
+          store?.diagnosticStage, '恢复未完成。云端没有任何设备文件时请先生成测试快照，或检查系统云同步开关。');
       }
     } finally {
       if (generation === this.pageGeneration) {

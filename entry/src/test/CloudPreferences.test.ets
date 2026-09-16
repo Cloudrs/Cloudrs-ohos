@@ -1,7 +1,7 @@
 import { describe, it, expect } from '@ohos/hypium';
 import { CloudPreferences } from '../main/ets/model/cloudsync/CloudPreferences';
 import { CloudPreference, CloudPreferencePolicy } from '../main/ets/model/cloudsync/CloudPreferencePolicy';
-import { CloudRestoreProbe } from '../main/ets/model/cloudsync/CloudRestoreProbe';
+import { CloudDeviceSnapshots } from '../main/ets/model/cloudsync/CloudDeviceSnapshot';
 import { CloudAccountProfile } from '../main/ets/model/cloudsync/CloudAccountProfile';
 import Constant from '../main/ets/model/Constant';
 import { ShowType, SortType } from '../main/ets/model/MenuModel';
@@ -83,19 +83,19 @@ export default function cloudPreferencesTest() {
       expect(kept.length).assertEqual(1);
       expect(JSON.stringify(kept).includes('must-not-leak')).assertFalse();
     });
-    it('snapshotCarriesPreferencesAndStaysBackwardCompatible', 0, () => {
-      const document = CloudRestoreProbe.encode([sampleProfile()], 'owner-a',
-        [{ key: Constant.APP_THEME_MODE, value: Constant.APP_THEME_DARK }]);
-      const snapshot = CloudRestoreProbe.decode(document, 'owner-a');
+    it('deviceSnapshotCarriesPreferences', 0, () => {
+      const profile = sampleProfile();
+      const document = CloudDeviceSnapshots.encode({
+        schemaVersion: 2, ownerOpenId: 'owner-a', deviceTag: 'a1b2c3d4e5f60718', updatedAt: 1,
+        profiles: [{
+          siteUrl: profile.siteUrl, username: profile.username,
+          displayName: profile.displayName, updatedAt: 1, deleted: false
+        }],
+        preferences: [{ key: Constant.APP_THEME_MODE, value: Constant.APP_THEME_DARK, updatedAt: 1 }]
+      });
+      const snapshot = CloudDeviceSnapshots.decode(document, 'owner-a', 'a1b2c3d4e5f60718');
       expect(snapshot.profiles.length).assertEqual(1);
       expect(snapshot.preferences.length).assertEqual(1);
-
-      // 旧快照没有 preferences 字段，必须按空处理而不是判定整份无效
-      const legacy = '{"schemaVersion":1,"ownerOpenId":"owner-a","profiles":[' +
-        '{"schemaVersion":1,"siteUrl":"https://cloud.example.com","username":"alice","displayName":"Alice"}]}';
-      const legacySnapshot = CloudRestoreProbe.decode(legacy, 'owner-a');
-      expect(legacySnapshot.profiles.length).assertEqual(1);
-      expect(legacySnapshot.preferences.length).assertEqual(0);
     });
   });
 }

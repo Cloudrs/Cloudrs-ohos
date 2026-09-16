@@ -1,6 +1,6 @@
 import { relationalStore } from '@kit.ArkData';
 import { CloudAccountProfile, CloudAccountProfiles } from './CloudAccountProfile';
-import { CloudProfileSink } from './CloudRestoreProbe';
+import { CloudProfileSink } from './CloudSyncPorts';
 
 /** Staging store for restored metadata; has no access to UserDatabase or active sessions. */
 export class CloudProfileStore implements CloudProfileSink {

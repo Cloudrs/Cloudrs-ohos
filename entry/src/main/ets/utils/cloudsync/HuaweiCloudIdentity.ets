@@ -1,7 +1,7 @@
 import { authentication } from '@kit.AccountKit';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { CloudIdentityPort } from '../../model/cloudsync/CloudRestoreProbe';
+import { CloudIdentityPort } from '../../model/cloudsync/CloudSyncPorts';
 
 /** Trust only the platform response and local account-state check, never a decoded JWT payload. */
 export class HuaweiCloudIdentity implements CloudIdentityPort {

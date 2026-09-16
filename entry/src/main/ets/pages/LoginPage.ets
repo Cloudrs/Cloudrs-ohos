@@ -1174,6 +1174,20 @@ export struct LoginPage {
 
   @Builder buttonScanAndUsers() {
     Row({ space: CloudThemeToken.loginFooterButtonGap }) {
+      // 华为账号标识受品牌规范约束，只能用官方组件渲染，样式参数之外的外观不可改。
+      // 用白底红标而不是黑色实心：按钮盒子和相邻两个一样是 36vp，黑色块的视觉重量会显得更大。
+      if (this.showCloudRestoreEntry) {
+        LoginWithHuaweiIDButton({
+          params: {
+            style: loginComponentManager.Style.ICON_WHITE,
+            iconRadius: CloudThemeToken.loginFooterHuaweiIconRadius,
+            loginType: loginComponentManager.LoginType.ID,
+            supportDarkMode: true
+          },
+          controller: this.huaweiLoginController
+        })
+      }
+
       CloudIconButton({
         icon: $r("app.media.ic_line_viewfinder"),
         buttonSize: CloudThemeToken.smallIconButtonSize,
@@ -1199,18 +1213,6 @@ export struct LoginPage {
         }
       })
 
-      // 华为账号标识受品牌规范约束，只能用官方组件渲染，样式参数之外的外观不可改
-      if (this.showCloudRestoreEntry) {
-        LoginWithHuaweiIDButton({
-          params: {
-            style: loginComponentManager.Style.ICON_BLACK,
-            iconRadius: CloudThemeToken.loginFooterHuaweiIconRadius,
-            loginType: loginComponentManager.LoginType.ID,
-            supportDarkMode: true
-          },
-          controller: this.huaweiLoginController
-        })
-      }
     }
   }
 

@@ -127,6 +127,14 @@
     {
       "name": "cloud_preview_close_icon",
       "value": "#F3F7FB"
+    },
+    {
+      "name": "cloud_sync_gradient_start",
+      "value": "#5E96FF"
+    },
+    {
+      "name": "cloud_sync_gradient_end",
+      "value": "#2F6BE0"
     }
   ]
 }

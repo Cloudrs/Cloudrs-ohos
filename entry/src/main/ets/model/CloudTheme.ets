@@ -436,6 +436,31 @@ export class CloudThemeToken {
   static readonly loginInputGroupGap: number = 10
   static readonly loginPasswordTransitionOffsetY: number = -30
   static readonly loginInputDisappearDuration: number = 150
+  // 云同步页
+  static readonly cloudSyncHeroSize: number = 72
+  static readonly cloudSyncHeroRadius: number = 22
+  static readonly cloudSyncHeroIconSize: number = 38
+  static readonly cloudSyncHeroTopPadding: number = 18
+  static readonly cloudSyncStatusRadius: number = 14
+  static readonly cloudSyncStatusDotSize: number = 6
+  static readonly cloudSyncStatusPaddingH: number = 12
+  static readonly cloudSyncStatusPaddingV: number = 5
+  static readonly cloudSyncCardRadius: number = 14
+  static readonly cloudSyncRowPaddingV: number = 13
+  static readonly cloudSyncFeatureIconRadius: number = 9
+  static readonly cloudSyncFeatureIconPadding: number = 7
+  static readonly cloudSyncAvatarSize: number = 38
+  static readonly cloudSyncAvatarRadius: number = 12
+  static readonly cloudSyncGoRadius: number = 14
+  static readonly cloudSyncGoPaddingH: number = 13
+  static readonly cloudSyncGoPaddingV: number = 5
+  static readonly cloudSyncTagRadius: number = 8
+  static readonly cloudSyncTagPaddingH: number = 8
+  static readonly cloudSyncTagPaddingV: number = 2
+  static readonly cloudSyncTagTextSize: number = 11
+  static readonly cloudSyncNoteIconSize: number = 15
+  static readonly cloudSyncDebugDashWidth: number = 1
+  static readonly cloudSyncGradientAngle: number = 145
   static readonly loginFooterButtonGap: number = 10
   static readonly loginFooterIconPadding: number = 5
   // 官方华为账号图标按钮的边长取 iconRadius 的两倍，这里对齐 smallIconButtonSize
@@ -496,6 +521,8 @@ export class CloudThemeToken {
   static readonly onPrimary: Color = Color.White
   static readonly transparent: Color = Color.Transparent
   static readonly previewBackground: Color = Color.Black
+  static readonly cloudSyncGradientStart: ResourceColor = $r('app.color.cloud_sync_gradient_start')
+  static readonly cloudSyncGradientEnd: ResourceColor = $r('app.color.cloud_sync_gradient_end')
   static readonly danger: ResourceColor = $r('app.color.cloud_danger')
   static readonly dangerSoft: ResourceColor = $r('app.color.cloud_danger_soft')
   static readonly success: ResourceColor = $r('app.color.cloud_success')

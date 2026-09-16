@@ -15,6 +15,13 @@ export interface CloudSnapshotWriter {
   remove(): Promise<boolean>;
 }
 
+/** 本机资料仓库。ownerScope 由 probe 内部的已验证身份提供，调用方拿不到也传不进来。 */
+export interface CloudProfileSink {
+  restore(ownerScope: string, document: string): CloudAccountProfile[];
+  list(ownerScope: string): CloudAccountProfile[];
+  clear(ownerScope: string): number;
+}
+
 interface CloudProfileSnapshot {
   schemaVersion: number;
   ownerOpenId: string;
@@ -51,6 +58,69 @@ export class CloudRestoreProbe {
     this.assertActive(generation);
     onStage('complete');
     return profiles;
+  }
+
+  /**
+   * 读云端快照并合并进本机资料仓库，返回合并后的全量资料。
+   * openID 只在方法内部流转，既不返回也不交给调用方，避免身份散进页面状态。
+   */
+  async restoreProfiles(identity: CloudIdentityPort, reader: CloudSnapshotReader, sink: CloudProfileSink,
+    onStage: (stage: string) => void = () => {}): Promise<CloudAccountProfile[]> {
+    const generation = ++this.generation;
+    onStage('huawei_login');
+    const openId = await identity.signIn();
+    this.assertActive(generation);
+    if (typeof openId !== 'string' || openId.length === 0 || openId.length > 256) {
+      throw new Error('INVALID_HUAWEI_IDENTITY');
+    }
+    onStage('account_check_before');
+    await identity.assertCurrent(openId);
+    this.assertActive(generation);
+    onStage('cloud_file_read');
+    const document = await reader.read();
+    this.assertActive(generation);
+    onStage('snapshot_validate');
+    const profiles = CloudRestoreProbe.decode(document, openId);
+    onStage('account_check_after');
+    // 落库前再确认一次：账号被切走时不能把上一个身份的资料并进新账号的分区
+    await identity.assertCurrent(openId);
+    this.assertActive(generation);
+    onStage('profile_store');
+    const merged = sink.restore(openId, CloudAccountProfiles.encode(profiles));
+    this.assertActive(generation);
+    onStage('complete');
+    return merged;
+  }
+
+  /** 读本机已恢复的资料，不碰云端。用于进页面时把上次的恢复结果显示回来。 */
+  async listRestored(identity: CloudIdentityPort, sink: CloudProfileSink): Promise<CloudAccountProfile[]> {
+    const generation = ++this.generation;
+    const openId = await identity.signIn();
+    this.assertActive(generation);
+    if (typeof openId !== 'string' || openId.length === 0 || openId.length > 256) {
+      throw new Error('INVALID_HUAWEI_IDENTITY');
+    }
+    await identity.assertCurrent(openId);
+    this.assertActive(generation);
+    const profiles = sink.list(openId);
+    this.assertActive(generation);
+    return profiles;
+  }
+
+  /** 清空当前身份名下的本机资料，返回删掉的条数。不碰云端，也不碰别的 owner 分区。 */
+  async clearRestored(identity: CloudIdentityPort, sink: CloudProfileSink): Promise<number> {
+    const generation = ++this.generation;
+    const openId = await identity.signIn();
+    this.assertActive(generation);
+    if (typeof openId !== 'string' || openId.length === 0 || openId.length > 256) {
+      throw new Error('INVALID_HUAWEI_IDENTITY');
+    }
+    // 删之前确认账号没变，否则会清掉另一个华为账号名下的资料
+    await identity.assertCurrent(openId);
+    this.assertActive(generation);
+    const removed = sink.clear(openId);
+    this.assertActive(generation);
+    return removed;
   }
 
   /** 写入前后都校验账号：签名后账号若被切走，绝不能把旧身份的快照写进新账号的云目录。 */

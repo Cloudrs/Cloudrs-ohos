@@ -1,8 +1,9 @@
 import { relationalStore } from '@kit.ArkData';
 import { CloudAccountProfile, CloudAccountProfiles } from './CloudAccountProfile';
+import { CloudProfileSink } from './CloudRestoreProbe';
 
 /** Staging store for restored metadata; has no access to UserDatabase or active sessions. */
-export class CloudProfileStore {
+export class CloudProfileStore implements CloudProfileSink {
   private store?: relationalStore.RdbStore;
 
   async init(context: Context): Promise<void> {
@@ -74,6 +75,15 @@ export class CloudProfileStore {
       store.rollBack();
       throw error as Error;
     }
+  }
+
+  /** 只清当前 owner 分区，别的华为账号恢复的资料不受影响。返回删掉的条数。 */
+  clear(ownerScope: string): number {
+    CloudProfileStore.checkOwner(ownerScope);
+    const store = this.requireStore();
+    const predicates = new relationalStore.RdbPredicates('profiles');
+    predicates.equalTo('owner_scope', ownerScope);
+    return store.deleteSync(predicates);
   }
 
   private requireStore(): relationalStore.RdbStore {

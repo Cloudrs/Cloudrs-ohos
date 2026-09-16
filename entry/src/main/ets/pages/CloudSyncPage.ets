@@ -7,6 +7,7 @@ import { DEBUG } from 'BuildProfile';
 import { common, ApplicationStateChangeCallback } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CloudRestoreProbe } from '../model/cloudsync/CloudRestoreProbe';
+import { CloudProfileStore } from '../model/cloudsync/CloudProfileStore';
 import { CloudDiagnosticProfiles } from '../model/cloudsync/CloudDiagnosticProfiles';
 import { HuaweiCloudIdentity } from '../utils/cloudsync/HuaweiCloudIdentity';
 import { CloudProfileFileReader } from '../utils/cloudsync/CloudProfileFileReader';
@@ -17,12 +18,13 @@ import appLogger from '../utils/AppLogger';
 @Component
 export struct CloudSyncPage {
   @StorageProp(Constant.NAV_BOTTOM_RECT_HEIGHT) bottomRectHeight: number = 0;
-  // Filled by the verified-owner restore coordinator in the cloud-service integration batch.
-  // Never read an arbitrary owner from preferences or substitute a local/demo account here.
-  @Prop restoredProfiles: CloudAccountProfile[] = [];
+  // 只接受当前已验证华为身份的恢复结果，绝不从偏好里读任意 owner，也不塞演示账号
+  @State private restoredProfiles: CloudAccountProfile[] = [];
   @State private probeBusy: boolean = false;
   @State private probeMessage: string = '';
   private probe: CloudRestoreProbe = new CloudRestoreProbe();
+  private profileStore: CloudProfileStore = new CloudProfileStore();
+  private storeReady: boolean = false;
   private pageGeneration: number = 0;
   private appContext?: common.ApplicationContext;
   private lifecycle: ApplicationStateChangeCallback = {
@@ -41,6 +43,30 @@ export struct CloudSyncPage {
     } catch (_) {
       this.appContext = undefined;
     }
+    this.loadRestoredProfiles();
+  }
+
+  /** 进页面时把上次恢复的资料显示回来。失败一律静默：没登录华为账号时这里不该打扰用户。 */
+  private async loadRestoredProfiles(): Promise<void> {
+    const generation = this.pageGeneration;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await this.requireProfileStore(context);
+      const profiles = await this.probe.listRestored(new HuaweiCloudIdentity(context), this.profileStore);
+      if (generation === this.pageGeneration) {
+        this.restoredProfiles = profiles;
+      }
+    } catch (error) {
+      appLogger.info('CloudRestore', `silent load skipped code=${(error as BusinessError).code ?? 'none'}`);
+    }
+  }
+
+  private async requireProfileStore(context: common.UIAbilityContext): Promise<void> {
+    if (this.storeReady) {
+      return;
+    }
+    await this.profileStore.init(context);
+    this.storeReady = true;
   }
 
   aboutToDisappear(): void {
@@ -116,6 +142,46 @@ export struct CloudSyncPage {
       confirmText: '写入',
       onConfirm: () => { this.writeDiagnosticSnapshot(); }
     });
+  }
+
+  private confirmClearRestored(): void {
+    if (!DEBUG || this.probeBusy) {
+      return;
+    }
+    showCloudConfirmDialog(this.getUIContext(), {
+      title: '清空本机恢复资料',
+      message: '只清除本机资料库里当前华为账号名下的恢复记录，不动云端快照，也不影响已登录的 Cloudreve 账号。确认清空？',
+      confirmText: '清空',
+      onConfirm: () => { this.clearRestoredProfiles(); }
+    });
+  }
+
+  private async clearRestoredProfiles(): Promise<void> {
+    if (!DEBUG || this.probeBusy) {
+      return;
+    }
+    const generation = ++this.pageGeneration;
+    this.probeBusy = true;
+    this.probeMessage = '正在清空本机恢复资料…';
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await this.requireProfileStore(context);
+      const removed = await this.probe.clearRestored(new HuaweiCloudIdentity(context), this.profileStore);
+      if (generation === this.pageGeneration) {
+        this.restoredProfiles = [];
+        this.probeMessage = removed > 0 ? `已清空 ${removed} 条本机恢复资料，云端快照未受影响。` :
+          '本机资料库里当前账号名下没有恢复记录。';
+      }
+    } catch (error) {
+      if (generation === this.pageGeneration) {
+        this.probeMessage = this.describeFailure('CloudRestore', error, 'profile_clear', 'profile_clear',
+          undefined, '清空本机恢复资料未完成。');
+      }
+    } finally {
+      if (generation === this.pageGeneration) {
+        this.probeBusy = false;
+      }
+    }
   }
 
   private confirmRemoveSnapshot(): void {
@@ -197,6 +263,45 @@ export struct CloudSyncPage {
     }
   }
 
+  private async restoreIntoProfiles(): Promise<void> {
+    if (!DEBUG || this.probeBusy) {
+      return;
+    }
+    if (!this.appContext) {
+      this.probeMessage = '无法监听账号验证期间的应用状态，请重新进入页面。';
+      return;
+    }
+    const generation = ++this.pageGeneration;
+    this.probeBusy = true;
+    this.probeMessage = '正在读取云端快照并合并到本机资料…';
+    let stage: string = 'context';
+    let reader: CloudProfileFileReader | undefined = undefined;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await this.requireProfileStore(context);
+      reader = new CloudProfileFileReader(context);
+      const merged = await this.probe.restoreProfiles(new HuaweiCloudIdentity(context), reader,
+        this.profileStore, (nextStage: string) => {
+          stage = nextStage;
+          appLogger.info('CloudRestore', `stage=${stage}`);
+        });
+      if (generation === this.pageGeneration) {
+        this.restoredProfiles = merged;
+        // 只恢复站点与用户名，凭据不同步，所以每个账号仍要各自登录一次
+        this.probeMessage = `已恢复 ${merged.length} 个账号资料。凭据不会同步，请在下方逐个登录。`;
+      }
+    } catch (error) {
+      if (generation === this.pageGeneration) {
+        this.probeMessage = this.describeFailure('CloudRestore', error, stage, 'cloud_file_read',
+          reader?.diagnosticStage, '恢复未完成。云端没有可用快照时请先生成测试快照，或检查系统云同步开关。');
+      }
+    } finally {
+      if (generation === this.pageGeneration) {
+        this.probeBusy = false;
+      }
+    }
+  }
+
   // 只输出固定阶段名与数字错误码，绝不落身份、令牌或快照内容
   private describeFailure(tag: string, error: Object, stage: string, fileStage: string,
     detail: string | undefined, fallback: string): string {
@@ -264,10 +369,19 @@ export struct CloudSyncPage {
           .borderRadius(CloudThemeToken.cardRadius)
 
           if (this.restoredProfiles.length > 0) {
-            Text('恢复的账号')
-              .fontSize(CloudThemeToken.textSizeLarge)
-              .fontColor(CloudThemeToken.textPrimary)
-              .width('100%')
+            Column({ space: CloudThemeToken.spacingSm }) {
+              Text(`恢复的账号 · ${this.restoredProfiles.length}`)
+                .fontSize(CloudThemeToken.textSizeLarge)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(CloudThemeToken.textPrimary)
+                .width('100%')
+              Text('站点和用户名已恢复，登录凭据不会同步，需要各自登录一次。')
+                .fontSize(CloudThemeToken.textSizeBody)
+                .fontColor(CloudThemeToken.textSecondary)
+                .width('100%')
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
             RestoredCloudAccounts({ profiles: this.restoredProfiles })
           }
 
@@ -276,7 +390,7 @@ export struct CloudSyncPage {
               Text('开发验证 · 只读')
                 .fontSize(CloudThemeToken.textSizeLarge)
                 .fontColor(CloudThemeToken.textPrimary)
-              Text('检查系统华为账号并读取应用专属测试资料。读取不会上传、删除或导入账号。')
+              Text('“验证账号与云目录”只读不落库；“恢复账号资料到本机”会把云端快照合并进本机资料库并显示在上方。')
                 .fontSize(CloudThemeToken.textSizeBody)
                 .fontColor(CloudThemeToken.textSecondary)
               Button(this.probeBusy ? '处理中…' : '验证账号与云目录')
@@ -285,6 +399,9 @@ export struct CloudSyncPage {
               Text('测试快照只写合成资料（example.com），归属绑定当前系统账号，只占用你自己的云空间。')
                 .fontSize(CloudThemeToken.textSizeBody)
                 .fontColor(CloudThemeToken.textSecondary)
+              Button(this.probeBusy ? '处理中…' : '恢复账号资料到本机')
+                .enabled(!this.probeBusy)
+                .onClick(() => { this.restoreIntoProfiles(); })
               Row({ space: CloudThemeToken.spacingMd }) {
                 Button('生成测试快照', { buttonStyle: ButtonStyleMode.NORMAL })
                   .layoutWeight(1)
@@ -297,6 +414,11 @@ export struct CloudSyncPage {
                   .onClick(() => { this.confirmRemoveSnapshot(); })
               }
               .width('100%')
+              Button('清空本机恢复资料', { buttonStyle: ButtonStyleMode.NORMAL })
+                .width('100%')
+                .fontColor(CloudThemeToken.danger)
+                .enabled(!this.probeBusy)
+                .onClick(() => { this.confirmClearRestored(); })
               if (this.probeMessage.length > 0) {
                 Text(this.probeMessage)
                   .fontSize(CloudThemeToken.textSizeBody)

@@ -1,7 +1,7 @@
 import { describe, it, expect } from '@ohos/hypium';
-import { CloudIdentityPort, CloudSnapshotReader, CloudSnapshotWriter,
+import { CloudIdentityPort, CloudSnapshotReader, CloudSnapshotWriter, CloudProfileSink,
   CloudRestoreProbe } from '../main/ets/model/cloudsync/CloudRestoreProbe';
-import { CloudAccountProfile } from '../main/ets/model/cloudsync/CloudAccountProfile';
+import { CloudAccountProfile, CloudAccountProfiles } from '../main/ets/model/cloudsync/CloudAccountProfile';
 
 const SNAPSHOT: string = '{"schemaVersion":1,"ownerOpenId":"owner-a","profiles":[' +
   '{"schemaVersion":1,"siteUrl":"https://cloud.example.com","username":"alice","displayName":"Alice",' +
@@ -48,6 +48,30 @@ class ProbeWriter implements CloudSnapshotWriter {
 /** 模拟调用方多塞字段：ArkTS 不允许对接口做下标写入，只能显式扩展 */
 interface ProfileWithSecret extends CloudAccountProfile {
   cookie: string;
+}
+
+class ProbeSink implements CloudProfileSink {
+  ownerScope: string = '';
+  restores: number = 0;
+  cleared: number = 0;
+  stored: CloudAccountProfile[] = [];
+  restore(ownerScope: string, document: string): CloudAccountProfile[] {
+    this.restores++;
+    this.ownerScope = ownerScope;
+    this.stored = CloudAccountProfiles.decode(document);
+    return this.stored;
+  }
+  list(ownerScope: string): CloudAccountProfile[] {
+    this.ownerScope = ownerScope;
+    return this.stored;
+  }
+  clear(ownerScope: string): number {
+    this.ownerScope = ownerScope;
+    this.cleared++;
+    const removed = this.stored.length;
+    this.stored = [];
+    return removed;
+  }
 }
 
 function sampleProfiles(): CloudAccountProfile[] {
@@ -135,6 +159,55 @@ export default function cloudRestoreProbeTest() {
       const document = CloudRestoreProbe.encode([tainted], 'owner-a');
       expect(document.includes('must-not-leak')).assertFalse();
       await mustReject(async () => { CloudRestoreProbe.decode(document, 'owner-b'); return; });
+    });
+    it('restoreStoresUnderVerifiedOwnerAndStripsCredentials', 0, async () => {
+      const identity = new ProbeIdentity();
+      const sink = new ProbeSink();
+      const merged = await new CloudRestoreProbe().restoreProfiles(identity, new ProbeReader(), sink);
+      expect(merged.length).assertEqual(1);
+      // ownerScope 只能来自已验证身份，不能来自下载下来的文档
+      expect(sink.ownerScope).assertEqual('owner-a');
+      expect(identity.checks).assertEqual(2);
+      expect(JSON.stringify(sink.stored).includes('must-not-leak')).assertFalse();
+    });
+    it('accountChangeBeforeStoreLeavesProfilesUntouched', 0, async () => {
+      const identity = new ProbeIdentity();
+      identity.changeOnSecondCheck = true;
+      const sink = new ProbeSink();
+      await mustReject(async () => {
+        await new CloudRestoreProbe().restoreProfiles(identity, new ProbeReader(), sink);
+      });
+      // 账号被切走时不能把上一个身份的资料并进新账号分区
+      expect(sink.restores).assertEqual(0);
+    });
+    it('listRestoredReadsOwnerPartitionWithoutCloudAccess', 0, async () => {
+      const sink = new ProbeSink();
+      sink.stored = sampleProfiles();
+      const profiles = await new CloudRestoreProbe().listRestored(new ProbeIdentity(), sink);
+      expect(profiles.length).assertEqual(1);
+      expect(sink.ownerScope).assertEqual('owner-a');
+      expect(sink.restores).assertEqual(0);
+    });
+    it('clearOnlyTouchesVerifiedOwnerPartition', 0, async () => {
+      const sink = new ProbeSink();
+      sink.stored = sampleProfiles();
+      const removed = await new CloudRestoreProbe().clearRestored(new ProbeIdentity(), sink);
+      expect(removed).assertEqual(1);
+      expect(sink.ownerScope).assertEqual('owner-a');
+      expect(sink.stored.length).assertEqual(0);
+    });
+    it('clearIsRefusedWhenAccountCheckFails', 0, async () => {
+      const identity = new ProbeIdentity();
+      // 第一次校验就失败：账号已经不是签名时那个，绝不能动任何分区
+      identity.changeOnSecondCheck = true;
+      identity.checks = 1;
+      const sink = new ProbeSink();
+      sink.stored = sampleProfiles();
+      await mustReject(async () => {
+        await new CloudRestoreProbe().clearRestored(identity, sink);
+      });
+      expect(sink.cleared).assertEqual(0);
+      expect(sink.stored.length).assertEqual(1);
     });
     it('removeReportsWhetherSnapshotExisted', 0, async () => {
       const writer = new ProbeWriter();

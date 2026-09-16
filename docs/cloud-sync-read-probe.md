@@ -44,6 +44,20 @@ AppScope/app.json5 已设置 cloudFileSyncEnabled=true，使应用具备云文�
 - 删除只 `unlink` 那一个固定文件名，不递归、不跟随符号链接、不碰云目录里的其他内容。
 - 两个入口都复用同一个忙碌闸和会话代次，与读取探针互斥。
 
+## 恢复结果落地
+
+`CloudRestoreProbe` 通过 `CloudProfileSink` 端口操作本机资料仓库，`CloudProfileStore` 显式实现该端口（ArkTS 不吃结构化匹配）。
+
+- `restoreProfiles`：读云端快照 → 校验 → **落库前再校验一次账号** → 合并进 owner 分区，返回合并后的全量资料
+- `listRestored`：只读本机分区，进页面时静默回填上次结果；失败一律静默，没登录华为账号时不打扰用户
+- `clearRestored`：只清当前 owner 分区，删之前同样先确认账号没变，否则会清掉另一个华为账号名下的资料
+
+openID 只在 probe 内部流转，既不返回也不交给页面。文档里「ownerScope 必须来自已验证身份、不能从下载的文档读」这条约束因此在类型层面就成立了——页面想传错都传不进来。
+
+2026-09-16 真机验证：写快照 → 恢复（`profile_store → complete`，2 条）→ 列表渲染 → 「去登录」带站点预填跳转 → 退出重进静默回填仍显示 2 条 → 清空（`已清空 2 条`）→ 列表消失。覆盖安装后资料仍在，跨版本持久化正常。
+
+列表同时验证了两条模型规则：同站不同子路径各算一条（`cloud.example.com` 与 `cloud.example.com/drive` 未被合并），空昵称回落显示用户名。
+
 ## 固定诊断文件
 
 名称：cloudrs-account-profiles-v1.json，位于应用自己的 cloudFileDir 根目录。

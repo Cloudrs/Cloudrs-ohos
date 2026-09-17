@@ -7,6 +7,7 @@ import cloudDeletionLogTest from './CloudDeletionLog.test';
 import cloudSyncSchedulePolicyTest from './CloudSyncSchedulePolicy.test';
 import cloudSyncStageTest from './CloudSyncStage.test';
 import cloudSyncCoordinatorTest from './CloudSyncCoordinator.test';
+import cloudPurchaseRecordTest from './CloudPurchaseRecord.test';
 
 export default function testsuite() {
   localUnitTest();
@@ -18,4 +19,5 @@ export default function testsuite() {
   cloudSyncSchedulePolicyTest();
   cloudSyncStageTest();
   cloudSyncCoordinatorTest();
+  cloudPurchaseRecordTest();
 }

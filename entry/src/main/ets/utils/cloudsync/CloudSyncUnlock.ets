@@ -5,38 +5,46 @@ import UserPreferences from '../../model/UserPreferences';
 /**
  * 云同步的解锁状态。
  *
- * IAP 还没接，正式构建里这里**永远返回 false**——本机偏好不是购买凭据，
- * 真接上之后必须走 Product Kit 校验，不能拿这个开关当数据源。
- * 留这个开关只为一件事：让 READY 段的界面在调试构建上可达、可验。
+ * 权益只有一个来源：支付服务返回并通过校验的凭据（见 CloudSyncPurchase）。
+ * 这里存的是那次校验的结果，不是凭据本身，也不接受任何其它写入路径。
+ *
+ * 非消耗型商品的权益挂在华为账号上而不是这台设备上，所以换机、重装后
+ * 本机标记会没有——那时候走"恢复购买"重新查一次，不是让用户再买一遍。
  */
 export class CloudSyncUnlock {
+  private static readonly ENTITLED_KEY: string = 'cloud_sync_entitled';
   private static readonly DEBUG_KEY: string = 'cloud_sync_debug_unlocked';
   private static readonly DEBUG_PURCHASABLE_KEY: string = 'cloud_sync_debug_purchasable';
 
   static isUnlocked(): boolean {
-    if (!DEBUG) {
-      // 正式构建：尚未开放购买，一律锁定
-      return false;
+    if (CloudSyncUnlock.isEntitled()) {
+      return true;
     }
-    return UserPreferences.getSync(Constant.USER_PREFERENCES,
+    // 调试构建可以跳过购买看 READY 段；正式构建这里恒为 false
+    return DEBUG && UserPreferences.getSync(Constant.USER_PREFERENCES,
       CloudSyncUnlock.DEBUG_KEY, false) as boolean === true;
   }
 
+  private static isEntitled(): boolean {
+    return UserPreferences.getSync(Constant.USER_PREFERENCES,
+      CloudSyncUnlock.ENTITLED_KEY, false) as boolean === true;
+  }
+
+  /** 仅供 CloudSyncPurchase 在凭据通过校验后调用 */
+  static grant(): void {
+    UserPreferences.putCriticalSync(Constant.USER_PREFERENCES, CloudSyncUnlock.ENTITLED_KEY, true);
+  }
+
   /**
-   * 商品是否已经可以购买。IAP 尚未接入，正式构建恒为 false——
-   * 此时解锁卡显示"暂未开放"，不给一个点了没反应的购买按钮。
-   *
-   * 调试构建可以打开，用来渲染商品上线后的真实售卖界面
-   * （AGC 提交商品审核需要应用内截图）。
+   * 商品是否已经可以购买。由页面在查到支付环境与商品信息后设置，
+   * 查不到就维持 false，界面显示"暂未开放"，不给一个点了没反应的按钮。
    */
   static isPurchaseAvailable(): boolean {
-    if (!DEBUG) {
-      return false;
-    }
-    return UserPreferences.getSync(Constant.USER_PREFERENCES,
+    return DEBUG && UserPreferences.getSync(Constant.USER_PREFERENCES,
       CloudSyncUnlock.DEBUG_PURCHASABLE_KEY, false) as boolean === true;
   }
 
+  /** 仅调试构建可用：渲染商品上线后的售卖界面，用于 AGC 商品审核截图 */
   static setDebugPurchasable(available: boolean): void {
     if (!DEBUG) {
       return;

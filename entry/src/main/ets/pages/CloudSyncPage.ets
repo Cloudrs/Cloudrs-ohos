@@ -10,6 +10,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { CloudProfileStore } from '../model/cloudsync/CloudProfileStore';
 import { CloudSyncScheduler } from '../utils/cloudsync/CloudSyncScheduler';
 import { CloudSyncUnlock } from '../utils/cloudsync/CloudSyncUnlock';
+import { CloudSyncPurchase, CloudProductInfo } from '../utils/cloudsync/CloudSyncPurchase';
 import { LocalAccountGateway } from '../utils/cloudsync/LocalAccountGateway';
 import { CloudSyncStage, CloudSyncStagePolicy, HuaweiIdentityState }
   from '../model/cloudsync/CloudSyncStage';
@@ -50,6 +51,8 @@ export struct CloudSyncPage {
    * 后启动的会把先启动的判成过期——表现为设备列表永远读不出来。
    */
   private deviceCoordinator: CloudSyncCoordinator = new CloudSyncCoordinator();
+  /** IAP 的“用户取消支付”，不是故障，不弹错误 */
+  private static readonly PURCHASE_CANCELLED: number = 1001500004;
   @State private autoSyncEnabled: boolean = false;
   /** 页面展示哪一段。初值 CHECKING，别让引导登录闪一帧 */
   @State private stage: CloudSyncStage = CloudSyncStage.CHECKING;
@@ -57,6 +60,9 @@ export struct CloudSyncPage {
   @State private hasPendingChanges: boolean = false;
   /** 商品是否已可购买。IAP 未接入时为 false，解锁卡显示“暂未开放” */
   @State private purchasable: boolean = false;
+  /** AGC 里配置的商品名与本地化价格。查不到就不显示价格，也不给购买按钮 */
+  @State private product: CloudProductInfo | undefined = undefined;
+  @State private purchaseBusy: boolean = false;
   /** 需要用户动手才能恢复的问题。等网络、电量低这类会自愈的不进这里 */
   @State private advice: CloudSyncAdvice | undefined = undefined;
   /** 已经在本机登录过的账号键，用来把恢复列表里那几条标成“已登录” */
@@ -122,8 +128,13 @@ export struct CloudSyncPage {
       appLogger.info('CloudSync', `huawei id absent code=${(error as BusinessError).code ?? 'none'}`);
       this.identityState = HuaweiIdentityState.SIGNED_OUT;
     }
-    if (generation === this.pageGeneration) {
-      this.stage = CloudSyncStagePolicy.resolve(this.identityState, CloudSyncUnlock.isUnlocked());
+    if (generation !== this.pageGeneration) {
+      return;
+    }
+    this.stage = CloudSyncStagePolicy.resolve(this.identityState, CloudSyncUnlock.isUnlocked());
+    // 只有确实停在"待解锁"这一段才去问支付服务，已买过的人不必白跑一次网络
+    if (this.stage === CloudSyncStage.LOCKED) {
+      this.loadProduct();
     }
   }
 
@@ -149,6 +160,23 @@ export struct CloudSyncPage {
   private otherDevices(): CloudDeviceSummary[] {
     const own = CloudDeviceTag.current();
     return this.devices.filter((device: CloudDeviceSummary) => device.deviceTag !== own);
+  }
+
+  /**
+   * 查支付环境与商品信息。任一步失败都维持"暂未开放"——
+   * 宁可不显示购买入口，也不给一个点了报错的按钮。
+   */
+  private async loadProduct(): Promise<void> {
+    const generation = this.pageGeneration;
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    if (!await CloudSyncPurchase.isAvailable(context)) {
+      return;
+    }
+    const info = await CloudSyncPurchase.loadProduct(context);
+    if (info && generation === this.pageGeneration) {
+      this.product = info;
+      this.purchasable = true;
+    }
   }
 
   /** 恢复列表里哪些账号本机已经登录过，登录过的就别再给一个"登录"按钮 */
@@ -320,27 +348,71 @@ export struct CloudSyncPage {
     });
   }
 
-  /**
-   * 购买入口。Product Kit 还没接，这里只能明确说"还没开放"——
-   * 绝不能本地置个标记就当买过了：解锁凭据必须来自支付服务的校验结果。
-   */
-  private startPurchase(): void {
-    this.probeMessage = '支付尚未接入，请等待版本更新。';
-    showCloudConfirmDialog(this.getUIContext(), {
-      title: '解锁云同步',
-      message: '支付功能尚未在当前版本开放，请等待后续版本更新。',
-      confirmText: '知道了',
-      onConfirm: () => {}
-    });
+  private async startPurchase(): Promise<void> {
+    if (this.purchaseBusy) {
+      return;
+    }
+    this.purchaseBusy = true;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      if (await CloudSyncPurchase.purchase(context)) {
+        this.onEntitled();
+      } else {
+        this.advice = {
+          title: '购买未完成',
+          detail: '支付服务没有返回可用的购买凭据。如果已经扣款，可稍后点「恢复购买」重试。'
+        };
+      }
+    } catch (error) {
+      // 用户主动取消不算故障，不该弹一条错误吓人
+      const code = (error as BusinessError).code;
+      appLogger.info('CloudPurchase', `purchase ended code=${code ?? 'none'}`);
+      if (code !== undefined && code !== CloudSyncPage.PURCHASE_CANCELLED) {
+        this.advice = {
+          title: '购买未完成',
+          detail: `支付没有完成（错误码 ${code}）。已扣款的话可点「恢复购买」找回。`
+        };
+      }
+    } finally {
+      this.purchaseBusy = false;
+    }
   }
 
-  private restorePurchase(): void {
-    showCloudConfirmDialog(this.getUIContext(), {
-      title: '恢复购买',
-      message: '支付功能尚未在当前版本开放，请等待后续版本更新。',
-      confirmText: '知道了',
-      onConfirm: () => {}
-    });
+  /**
+   * 恢复购买。非消耗型商品的权益挂在华为账号上，换机、重装后走这里，
+   * 不是让用户再买一遍。
+   */
+  private async restorePurchase(): Promise<void> {
+    if (this.purchaseBusy) {
+      return;
+    }
+    this.purchaseBusy = true;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      if (await CloudSyncPurchase.restore(context)) {
+        this.onEntitled();
+      } else {
+        this.advice = {
+          title: '没有找到购买记录',
+          detail: '当前华为账号名下没有这个商品的有效订单。请确认登录的是当初购买时用的账号。'
+        };
+      }
+    } catch (error) {
+      appLogger.error('CloudPurchase', `restore failed code=${(error as BusinessError).code ?? 'none'}`);
+      this.advice = {
+        title: '恢复购买失败',
+        detail: '没能查到订单，稍后再试。'
+      };
+    } finally {
+      this.purchaseBusy = false;
+    }
+  }
+
+  /** 拿到权益后立刻切到日常态，别让用户买完还停在购买页 */
+  private onEntitled(): void {
+    this.advice = undefined;
+    this.debugUnlocked = CloudSyncUnlock.isUnlocked();
+    this.stage = CloudSyncStagePolicy.resolve(this.identityState, CloudSyncUnlock.isUnlocked());
   }
 
   private confirmForgetDevice(device: CloudDeviceSummary): void {
@@ -863,7 +935,8 @@ export struct CloudSyncPage {
         .opacity(CloudThemeToken.cloudSyncBuyBodyOpacity)
         .width('100%')
       Row({ space: CloudThemeToken.spacingMd }) {
-        Text('¥9.9')
+        // 价格取 AGC 里配置的本地化字符串，不在客户端写死
+        Text(this.product?.price ?? '¥9.9')
           .fontSize(CloudThemeToken.textSizeDisplay)
           .fontWeight(FontWeight.Bold)
           .fontColor(CloudThemeToken.onPrimary)
@@ -874,13 +947,15 @@ export struct CloudSyncPage {
       }
       .alignItems(VerticalAlign.Bottom)
       if (this.purchasable) {
-        Button('立即解锁')
+        Button(this.purchaseBusy ? '处理中…' : '立即解锁')
           .width('100%')
+          .enabled(!this.purchaseBusy)
           .backgroundColor(CloudThemeToken.onPrimary)
           .fontColor(CloudThemeToken.cloudSyncGradientEnd)
           .onClick(() => { this.startPurchase(); })
         Button('已购买过？恢复购买', { buttonStyle: ButtonStyleMode.TEXTUAL })
           .width('100%')
+          .enabled(!this.purchaseBusy)
           .fontColor(CloudThemeToken.onPrimary)
           .opacity(CloudThemeToken.cloudSyncBuyBodyOpacity)
           .onClick(() => { this.restorePurchase(); })

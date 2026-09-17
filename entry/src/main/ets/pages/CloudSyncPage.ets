@@ -317,6 +317,44 @@ export struct CloudSyncPage {
     });
   }
 
+  private confirmForgetDevice(device: CloudDeviceSummary): void {
+    if (this.probeBusy) {
+      return;
+    }
+    const label = device.deviceName ?? '这台设备';
+    showCloudConfirmDialog(this.getUIContext(), {
+      title: '移除设备记录',
+      // 说清可逆性：那台设备还在用的话会自己回来，避免用户以为这是个破坏性操作
+      message: `将删除“${label}”在云空间里的那份记录，它的账号不再参与合并。` +
+        `如果那台设备还在用，它下次同步时会重新出现。本机数据不受影响。`,
+      confirmText: '移除',
+      onConfirm: () => { this.forgetDevice(device); }
+    });
+  }
+
+  private async forgetDevice(device: CloudDeviceSummary): Promise<void> {
+    if (this.probeBusy) {
+      return;
+    }
+    this.probeBusy = true;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await this.deviceCoordinator.forget(new HuaweiCloudIdentity(context),
+        new CloudDeviceFileStore(context), device.deviceTag);
+      // 直接从本地列表摘掉，不等下一次读云目录，否则刚点完那一行还杵在那儿
+      this.devices = this.devices.filter((item: CloudDeviceSummary) =>
+        item.deviceTag !== device.deviceTag);
+    } catch (error) {
+      this.advice = {
+        title: '移除设备记录失败',
+        detail: '云目录可能暂时不可写，或这份记录的归属校验没通过。稍后再试。'
+      };
+      appLogger.error('CloudSync', `forget device failed code=${(error as BusinessError).code ?? 'none'}`);
+    } finally {
+      this.probeBusy = false;
+    }
+  }
+
   private confirmClearRestored(): void {
     // 正式界面的"清除恢复记录"也走这里，所以不按 DEBUG 门控
     if (this.probeBusy) {
@@ -963,6 +1001,19 @@ export struct CloudSyncPage {
             }
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)
+            Text('移除')
+              .fontSize(CloudThemeToken.textSizeSmallPlus)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(CloudThemeToken.danger)
+              .padding({
+                left: CloudThemeToken.cloudSyncGoPaddingH,
+                right: CloudThemeToken.cloudSyncGoPaddingH,
+                top: CloudThemeToken.cloudSyncGoPaddingV,
+                bottom: CloudThemeToken.cloudSyncGoPaddingV
+              })
+              .border({ width: CloudThemeToken.lineWidth, color: CloudThemeToken.line })
+              .borderRadius(CloudThemeToken.cloudSyncGoRadius)
+              .onClick(() => { this.confirmForgetDevice(device); })
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
@@ -985,6 +1036,10 @@ export struct CloudSyncPage {
       .enabled(!this.probeBusy)
       .onClick(() => { this.restoreIntoProfiles(); })
     Text('取回账号只会新增，不会覆盖或删除这台设备上已登录的账号。')
+      .fontSize(CloudThemeToken.textSizeSmall)
+      .fontColor(CloudThemeToken.textSecondary)
+      .width('100%')
+    Text('重装或换机后这里可能留下已经不用的旧记录，可以直接移除。')
       .fontSize(CloudThemeToken.textSizeSmall)
       .fontColor(CloudThemeToken.textSecondary)
       .width('100%')

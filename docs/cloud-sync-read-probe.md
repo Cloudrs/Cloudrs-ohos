@@ -245,6 +245,34 @@ openID 只在 probe 内部流转，既不返回也不交给页面。文档里「
 条幅**刻意不带"前往系统设置"按钮**：真机实测 `action.settings.app.info` 解析不了
 （弹「暂无可用打开方式」），云空间那一页更没有公开的 want。路径直接写进文案。
 
+**2026-09-17 正式签名已验通（Mate 70 Pro）。** 此前所有验证都是 debug 签名下跑的，
+而账号服务与端云协同是绑在证书上的，这条一直是发版阻塞项。现在验掉了：
+
+| 验证项（正式证书） | 结果 |
+|---|---|
+| 登录页官方按钮拉起华为登录 | 通过 |
+| `resolveStage()` 静默 `signIn()` | 成功 → 页面落在 LOCKED 段而不是"未登录"引导页，说明账号服务接受这张证书 |
+| 写云目录 | 「已写入本机设备文件：2 条账号记录和 9 项配置」，**无 13900012** |
+| 触发端云同步 + 查文件状态 | 「测试快照当前状态：已上云」 |
+
+**怎么做到侧载的**：`CloudrsRelease.p7b` 是 `type: release` 且没有 `device-ids`，
+只能走应用市场分发，hdc 装会报 `9568322 not trusted app source`。
+改用 AGC 的**指定设备发布**生成 `DebugRelease.p7b`——同样是 `type: release`、
+`distribution-certificate` 指纹与正式证书一致（`1E:85:71:A9:…:87`），但带两台测试机的
+UDID 白名单，于是可以侧载。build-profile.json5 里加了 `releaseTest` 签名配置与同名产品：
+
+```
+hvigorw --mode module -p product=releaseTest -p buildMode=release -p module=entry@default assembleHap
+```
+
+注意 `build-profile.json5` 不入库（见 [[project_build_profile_not_tracked]]），
+换机器或重新 clone 后要重新加这段配置。
+
+**正式签名下的两个差异**，后续调试要记住：
+- `hdc file recv` 读不了应用沙箱了（`permission denied`），应用日志拿不到，只能用 `hilog`。
+- 首次启动有隐私同意页，不点"同意"就停在那儿。第一次看以为是卡死，其实不是——
+  截图时别把底部按钮裁掉。
+
 仍未验证：文件缓存与 Location 状态流转（`CloudFileCache`）、损坏 UTF-8 / 超限 / 读取途中切换账号或退后台等边界。这些边界都需要往云目录里放畸形文件，而 hdc 没有写权限，只能靠 DevEco Device File Browser 或再加临时的 DEBUG 构造入口。
 
 顺带记一个死路：`hdc shell` 只有 uid 2000，写不进应用云目录，`hdc file send` 同样被拒，`hdc shell -b <bundle>` 在这个版本没真进沙箱。手工塞测试文件只能用 DevEco Device File Browser——这也是加 DEBUG 写入口的直接原因：快照里的 ownerOpenId 必须等于本机账号的真实 OpenID，而代码刻意不记录也不展示它，手工根本拼不出能过归属校验的文件。

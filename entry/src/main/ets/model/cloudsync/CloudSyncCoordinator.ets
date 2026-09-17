@@ -176,6 +176,41 @@ export class CloudSyncCoordinator {
   }
 
   /**
+   * 移除另一台设备的那份文件。
+   *
+   * 为什么需要这个：设备标记是本机随机生成的，重装后会换一个新的，
+   * 旧文件永远留在云目录里，在"其它设备"列表上表现为一台永远不会消失的幽灵设备。
+   * 而"很久没更新"并不等于"已失效"——一台关机一个月的设备看起来一模一样，
+   * 所以不能按时间自动删，只能由用户对着列表点。
+   *
+   * 删之前必须先把文件解出来并通过归属校验：解不开或归属对不上就拒删。
+   * 宁可留一份删不掉的垃圾，也不能误删别人的文件。
+   */
+  async forget(identity: CloudIdentityPort, store: CloudDeviceStore,
+    deviceTag: string): Promise<boolean> {
+    const generation = ++this.generation;
+    const openId = await identity.signIn();
+    this.assertActive(generation);
+    if (typeof openId !== 'string' || openId.length === 0 || openId.length > 256) {
+      throw new Error('INVALID_HUAWEI_IDENTITY');
+    }
+    await identity.assertCurrent(openId);
+    this.assertActive(generation);
+    const document = await store.readOwn(CloudDeviceSnapshots.checkDeviceTag(deviceTag));
+    this.assertActive(generation);
+    if (document === undefined) {
+      // 文件本来就不在了，当作已移除
+      return false;
+    }
+    // 归属校验：decode 会同时核对 ownerOpenId 与文件名里的设备标记，不通过就抛
+    CloudDeviceSnapshots.decode(document, openId, deviceTag);
+    this.assertActive(generation);
+    const removed = await store.removeOwn(deviceTag);
+    this.assertActive(generation);
+    return removed;
+  }
+
+  /**
    * 把本机现状与自己上一版比对，得出这次要写的记录。
    * 只有内容真的变了才更新时间戳，否则每次发布都把自己刷成最新、白白赢过别的设备。
    */

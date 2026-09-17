@@ -55,6 +55,8 @@ export struct CloudSyncPage {
   @State private stage: CloudSyncStage = CloudSyncStage.CHECKING;
   @State private debugUnlocked: boolean = false;
   @State private hasPendingChanges: boolean = false;
+  /** 商品是否已可购买。IAP 未接入时为 false，解锁卡显示“暂未开放” */
+  @State private purchasable: boolean = false;
   /** 需要用户动手才能恢复的问题。等网络、电量低这类会自愈的不进这里 */
   @State private advice: CloudSyncAdvice | undefined = undefined;
   /** 已经在本机登录过的账号键，用来把恢复列表里那几条标成“已登录” */
@@ -100,6 +102,7 @@ export struct CloudSyncPage {
     this.observeCloudSync();
     this.autoSyncEnabled = CloudSyncScheduler.isEnabled();
     this.debugUnlocked = CloudSyncUnlock.isUnlocked();
+    this.purchasable = CloudSyncUnlock.isPurchaseAvailable();
     this.hasPendingChanges = CloudSyncScheduler.hasPending();
     this.refreshSignedInKeys();
   }
@@ -314,6 +317,29 @@ export struct CloudSyncPage {
         '同名文件会被覆盖。确认继续？',
       confirmText: '写入',
       onConfirm: () => { this.writeDiagnosticSnapshot(); }
+    });
+  }
+
+  /**
+   * 购买入口。Product Kit 还没接，这里只能明确说"还没开放"——
+   * 绝不能本地置个标记就当买过了：解锁凭据必须来自支付服务的校验结果。
+   */
+  private startPurchase(): void {
+    this.probeMessage = '支付尚未接入，请等待版本更新。';
+    showCloudConfirmDialog(this.getUIContext(), {
+      title: '解锁云同步',
+      message: '支付功能尚未在当前版本开放，请等待后续版本更新。',
+      confirmText: '知道了',
+      onConfirm: () => {}
+    });
+  }
+
+  private restorePurchase(): void {
+    showCloudConfirmDialog(this.getUIContext(), {
+      title: '恢复购买',
+      message: '支付功能尚未在当前版本开放，请等待后续版本更新。',
+      confirmText: '知道了',
+      onConfirm: () => {}
     });
   }
 
@@ -847,18 +873,31 @@ export struct CloudSyncPage {
           .opacity(CloudThemeToken.cloudSyncBuyBodyOpacity)
       }
       .alignItems(VerticalAlign.Bottom)
-      Button('暂未开放')
-        .width('100%')
-        .enabled(false)
-        .backgroundColor(CloudThemeToken.cloudSyncBuyDisabledBackground)
-        .fontColor(CloudThemeToken.cloudSyncBuyDisabledText)
-        .opacity(1)
-      Text('当前版本尚不支持购买与恢复购买，开放后可在此一次解锁。')
-        .fontSize(CloudThemeToken.textSizeSmall)
-        .fontColor(CloudThemeToken.onPrimary)
-        .opacity(CloudThemeToken.cloudSyncBuyBodyOpacity)
-        .textAlign(TextAlign.Center)
-        .width('100%')
+      if (this.purchasable) {
+        Button('立即解锁')
+          .width('100%')
+          .backgroundColor(CloudThemeToken.onPrimary)
+          .fontColor(CloudThemeToken.cloudSyncGradientEnd)
+          .onClick(() => { this.startPurchase(); })
+        Button('已购买过？恢复购买', { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .width('100%')
+          .fontColor(CloudThemeToken.onPrimary)
+          .opacity(CloudThemeToken.cloudSyncBuyBodyOpacity)
+          .onClick(() => { this.restorePurchase(); })
+      } else {
+        Button('暂未开放')
+          .width('100%')
+          .enabled(false)
+          .backgroundColor(CloudThemeToken.cloudSyncBuyDisabledBackground)
+          .fontColor(CloudThemeToken.cloudSyncBuyDisabledText)
+          .opacity(1)
+        Text('当前版本尚不支持购买与恢复购买，开放后可在此一次解锁。')
+          .fontSize(CloudThemeToken.textSizeSmall)
+          .fontColor(CloudThemeToken.onPrimary)
+          .opacity(CloudThemeToken.cloudSyncBuyBodyOpacity)
+          .textAlign(TextAlign.Center)
+          .width('100%')
+      }
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -1130,6 +1169,28 @@ export struct CloudSyncPage {
         .fontColor(CloudThemeToken.danger)
         .enabled(!this.probeBusy)
         .onClick(() => { this.confirmClearRestored(); })
+      Row({ space: CloudThemeToken.spacingCard }) {
+        Column({ space: CloudThemeToken.spacingTiny }) {
+          Text('模拟商品可购买')
+            .fontSize(CloudThemeToken.textSizeSmallPlus)
+            .fontColor(CloudThemeToken.textPrimary)
+            .width('100%')
+          Text('渲染商品上线后的售卖界面，用于 AGC 商品审核截图。正式构建恒为关。')
+            .fontSize(CloudThemeToken.textSizeSmall)
+            .fontColor(CloudThemeToken.textSecondary)
+            .width('100%')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+        Toggle({ type: ToggleType.Switch, isOn: this.purchasable })
+          .selectedColor(CloudThemeToken.primary)
+          .onChange((isOn: boolean) => {
+            this.purchasable = isOn;
+            CloudSyncUnlock.setDebugPurchasable(isOn);
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
       Row({ space: CloudThemeToken.spacingCard }) {
         Column({ space: CloudThemeToken.spacingTiny }) {
           Text('模拟已解锁')

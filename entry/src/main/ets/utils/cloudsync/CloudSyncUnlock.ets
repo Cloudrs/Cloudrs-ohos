@@ -11,6 +11,7 @@ import UserPreferences from '../../model/UserPreferences';
  */
 export class CloudSyncUnlock {
   private static readonly DEBUG_KEY: string = 'cloud_sync_debug_unlocked';
+  private static readonly DEBUG_PURCHASABLE_KEY: string = 'cloud_sync_debug_purchasable';
 
   static isUnlocked(): boolean {
     if (!DEBUG) {
@@ -19,6 +20,29 @@ export class CloudSyncUnlock {
     }
     return UserPreferences.getSync(Constant.USER_PREFERENCES,
       CloudSyncUnlock.DEBUG_KEY, false) as boolean === true;
+  }
+
+  /**
+   * 商品是否已经可以购买。IAP 尚未接入，正式构建恒为 false——
+   * 此时解锁卡显示"暂未开放"，不给一个点了没反应的购买按钮。
+   *
+   * 调试构建可以打开，用来渲染商品上线后的真实售卖界面
+   * （AGC 提交商品审核需要应用内截图）。
+   */
+  static isPurchaseAvailable(): boolean {
+    if (!DEBUG) {
+      return false;
+    }
+    return UserPreferences.getSync(Constant.USER_PREFERENCES,
+      CloudSyncUnlock.DEBUG_PURCHASABLE_KEY, false) as boolean === true;
+  }
+
+  static setDebugPurchasable(available: boolean): void {
+    if (!DEBUG) {
+      return;
+    }
+    UserPreferences.putCriticalSync(Constant.USER_PREFERENCES,
+      CloudSyncUnlock.DEBUG_PURCHASABLE_KEY, available);
   }
 
   /** 仅调试构建可用。正式构建调用无效，避免被误当成解锁入口。 */

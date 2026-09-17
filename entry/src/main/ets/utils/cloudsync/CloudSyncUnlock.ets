@@ -32,7 +32,17 @@ export class CloudSyncUnlock {
 
   /** 仅供 CloudSyncPurchase 在凭据通过校验后调用 */
   static grant(): void {
-    UserPreferences.putCriticalSync(Constant.USER_PREFERENCES, CloudSyncUnlock.ENTITLED_KEY, true);
+    CloudSyncUnlock.persist(true);
+  }
+
+  /** 权益的唯一落盘口。调用方只有 CloudSyncPurchase：购买成功、或与支付服务对账之后 */
+  static persist(entitled: boolean): void {
+    UserPreferences.putCriticalSync(Constant.USER_PREFERENCES,
+      CloudSyncUnlock.ENTITLED_KEY, entitled);
+  }
+
+  static isCached(): boolean {
+    return CloudSyncUnlock.isEntitled();
   }
 
   /**

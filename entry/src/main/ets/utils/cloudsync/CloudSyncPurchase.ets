@@ -2,6 +2,8 @@ import { iap } from '@kit.IAPKit';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CloudPurchaseRecord, CloudPurchaseRecords } from '../../model/cloudsync/CloudPurchaseRecord';
+import { CloudEntitlementCheck, CloudEntitlementPolicy }
+  from '../../model/cloudsync/CloudEntitlementPolicy';
 import AppLogger from '../AppLogger';
 import { CloudSyncUnlock } from './CloudSyncUnlock';
 
@@ -22,9 +24,10 @@ export interface CloudProductInfo {
  *     下次查询还会把它当待处理，用户会看到重复的发货提示。
  *   - 权益只从支付服务返回的凭据里得出，本机不接受任何其它来源。
  *
- * **尚未做签名校验**：凭据里的 signature 需要用 AGC 的支付公钥验签，
- * 公钥还没拿到。没有服务端的情况下这层校验只能放客户端，挡不住改机，
- * 但至少能挡住随手伪造的凭据——拿到公钥后必须补上。
+ * **不做本地验签**：AGC 的客户端验签公钥接口在 HarmonyOS NEXT 上已标注正在下线，
+ * 而本应用没有服务端，走不了 JWT 那条服务端校验。所以权威来源是
+ * `queryOwnedPurchases`——问支付服务这个华为账号拥有哪些商品，
+ * 本机标记只当离线缓存。判定规则见 CloudEntitlementPolicy。
  */
 export class CloudSyncPurchase {
   /** 支付环境是否可用。不可用时界面不该显示购买入口。 */
@@ -80,6 +83,35 @@ export class CloudSyncPurchase {
       return false;
     }
     return await CloudSyncPurchase.grant(context, record);
+  }
+
+  /**
+   * 和支付服务对一次账。返回本次判定出的权益，并按需要改写本机缓存。
+   * 问不到服务时维持现状——离线不是撤销权益的理由。
+   */
+  static async reconcile(context: common.UIAbilityContext): Promise<boolean> {
+    const cached = CloudSyncUnlock.isCached();
+    let check = CloudEntitlementCheck.UNAVAILABLE;
+    try {
+      // 先确认支付环境。环境不可用时 queryOwnedPurchases 即便返回空列表，
+      // 那也只说明问不到，不代表"这个账号没买过"——据此撤销就是误伤付费用户
+      await iap.queryEnvironmentStatus(context);
+      const owned = await iap.queryOwnedPurchases(context, {
+        productType: iap.ProductType.NONCONSUMABLE
+      });
+      const record = CloudPurchaseRecords.findEntitlement(owned.inAppPurchaseDataList ?? []);
+      check = record ? CloudEntitlementCheck.OWNED : CloudEntitlementCheck.NOT_OWNED;
+    } catch (error) {
+      // 离线、服务未开通、接口报错都归到"问不到"，绝不当成"没买过"
+      AppLogger.info(TAG, `reconcile skipped code=${(error as BusinessError).code ?? 'none'}`);
+    }
+    const decision = CloudEntitlementPolicy.resolve(cached, check);
+    if (decision.persist !== undefined) {
+      CloudSyncUnlock.persist(decision.persist);
+    }
+    // 无条件记一行：权益出问题时这是唯一能看出"服务说了什么"的地方
+    AppLogger.info(TAG, `reconcile cached=${cached} check=${check} entitled=${decision.entitled}`);
+    return decision.entitled;
   }
 
   private static async acceptCredential(context: common.UIAbilityContext,

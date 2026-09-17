@@ -132,7 +132,17 @@ export struct CloudSyncPage {
       return;
     }
     this.stage = CloudSyncStagePolicy.resolve(this.identityState, CloudSyncUnlock.isUnlocked());
-    // 只有确实停在"待解锁"这一段才去问支付服务，已买过的人不必白跑一次网络
+    if (this.identityState !== HuaweiIdentityState.SIGNED_IN) {
+      return;
+    }
+    // 和支付服务对一次账：换机后能自动拿回权益，退款后能被撤销
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const entitled = await CloudSyncPurchase.reconcile(context);
+    if (generation !== this.pageGeneration) {
+      return;
+    }
+    this.stage = CloudSyncStagePolicy.resolve(this.identityState, entitled);
+    // 只有确实停在"待解锁"这一段才去问商品信息，已买过的人不必白跑一次网络
     if (this.stage === CloudSyncStage.LOCKED) {
       this.loadProduct();
     }

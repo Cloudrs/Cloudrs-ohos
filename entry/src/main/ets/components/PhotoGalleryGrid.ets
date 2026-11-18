@@ -1,3 +1,4 @@
+import { SuppressWarnings, SuppressWarningsType } from '@kit.BasicServicesKit';
 import { CloudThemeToken } from '../model/CloudTheme';
 import { PhotoBackupItem } from '../model/PhotoBackupModel';
 import {
@@ -137,6 +138,8 @@ export struct PhotoGalleryGrid {
     // NONE: render nothing
   }
 
+  // Circle().fill() 在 26 SDK 被重标 since-26，实为误报（master 上一直在 API 23 真机跑）
+  @SuppressWarnings({ rules: [SuppressWarningsType.COMPATIBILITY] })
   @Builder badgeDot(icon: ResourceStr, fill: ResourceColor) {
     Stack() {
       Circle({ width: BADGE_SIZE, height: BADGE_SIZE })
@@ -189,8 +192,9 @@ export struct PhotoGalleryGrid {
     .onClick(() => { this.toggleCollapse(row.title); })
   }
 
+  // 回到顶部：内容区、不在沉浸光感生效范围，与文件页上传 FAB 同款磨砂（淡染 + 强背景模糊 + 光边 + 投影）
   @Builder backTopFab() {
-    Button({ type: ButtonType.Circle }) {
+    Stack() {
       Image($r('app.media.ic_chevron_down'))
         .width(FAB_ICON_SIZE)
         .height(FAB_ICON_SIZE)
@@ -200,11 +204,16 @@ export struct PhotoGalleryGrid {
     }
     .width(FAB_SIZE)
     .height(FAB_SIZE)
-    .backgroundColor('rgba(150, 150, 150, 0.25)')
-    .backdropBlur(18)
-    .border({ width: CloudThemeToken.lineWidth, color: CloudThemeToken.line })
+    .borderRadius(FAB_SIZE / 2)
+    .clip(true)
+    .backgroundColor(CloudThemeToken.controlFrost)
+    .backdropBlur(CloudThemeToken.controlFrostBlur)
+    .border({ width: CloudThemeToken.controlRimWidth, color: CloudThemeToken.controlRim })
+    .shadow(ShadowStyle.OUTER_DEFAULT_SM)
+    .hoverEffect(HoverEffect.Highlight)
     .margin({ right: CloudThemeToken.spacingPage, bottom: this.bottomInset + CloudThemeToken.spacingPage })
     .transition(TransitionEffect.OPACITY.animation({ duration: 200 }))
+    .accessibilityText('回到顶部')
     .onClick(() => { this.scroller.scrollToIndex(0, true); })
   }
 

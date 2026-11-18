@@ -25,8 +25,32 @@
       "value": "#D9151B23"
     },
     {
+      "name": "cloud_suggest_highlight",
+      "value": "#1AFFFFFF"
+    },
+    {
       "name": "cloud_surface_glass_strong",
       "value": "#CC151B23"
+    },
+    {
+      "name": "cloud_control_rim",
+      "value": "#33FFFFFF"
+    },
+    {
+      "name": "cloud_control_frost",
+      "value": "#401F2937"
+    },
+    {
+      "name": "cloud_video_controls_frost",
+      "value": "#9E1F2937"
+    },
+    {
+      "name": "cloud_video_control_button",
+      "value": "#14FFFFFF"
+    },
+    {
+      "name": "cloud_video_slider_track",
+      "value": "#38FFFFFF"
     },
     {
       "name": "cloud_search_field_background",
@@ -77,10 +101,6 @@
       "value": "#A7B1C2"
     },
     {
-      "name": "file_icon_background",
-      "value": "#1F2937"
-    },
-    {
       "name": "cloud_danger",
       "value": "#FF6B70"
     },
@@ -91,6 +111,14 @@
     {
       "name": "cloud_success",
       "value": "#4FCB7A"
+    },
+    {
+      "name": "cloud_warning",
+      "value": "#FBBF24"
+    },
+    {
+      "name": "cloud_warning_soft",
+      "value": "#3A2E14"
     },
     {
       "name": "cloud_success_soft",
@@ -135,6 +163,114 @@
     {
       "name": "cloud_sync_gradient_end",
       "value": "#2F6BE0"
+    },
+    {
+      "name": "cloud_segment_selected",
+      "value": "#2D3746"
+    },
+    {
+      "name": "file_tile_image",
+      "value": "#172A2C"
+    },
+    {
+      "name": "file_tile_video",
+      "value": "#212434"
+    },
+    {
+      "name": "file_tile_audio",
+      "value": "#27222F"
+    },
+    {
+      "name": "file_tile_pdf",
+      "value": "#272229"
+    },
+    {
+      "name": "file_tile_word",
+      "value": "#1B2634"
+    },
+    {
+      "name": "file_tile_excel",
+      "value": "#192B2A"
+    },
+    {
+      "name": "file_tile_ppt",
+      "value": "#272525"
+    },
+    {
+      "name": "file_tile_archive",
+      "value": "#272823"
+    },
+    {
+      "name": "file_tile_text",
+      "value": "#1F262F"
+    },
+    {
+      "name": "file_tile_code",
+      "value": "#182834"
+    },
+    {
+      "name": "file_tile_markdown",
+      "value": "#212730"
+    },
+    {
+      "name": "file_tile_other",
+      "value": "#1D242C"
+    },
+    {
+      "name": "file_icon_option_selected",
+      "value": "#18243A"
+    },
+    {
+      "name": "file_tile_app",
+      "value": "#1E2434"
+    },
+    {
+      "name": "file_tile_disk",
+      "value": "#172A2F"
+    },
+    {
+      "name": "file_tile_font",
+      "value": "#272922"
+    },
+    {
+      "name": "file_tile_ebook",
+      "value": "#202B24"
+    },
+    {
+      "name": "file_tile_design",
+      "value": "#262334"
+    },
+    {
+      "name": "file_tile_database",
+      "value": "#162A33"
+    },
+    {
+      "name": "file_tile_config",
+      "value": "#21262D"
+    },
+    {
+      "name": "file_tile_torrent",
+      "value": "#272525"
+    },
+    {
+      "name": "file_tile_cert",
+      "value": "#272521"
+    },
+    {
+      "name": "file_tile_subtitle",
+      "value": "#212434"
+    },
+    {
+      "name": "file_tile_web",
+      "value": "#1D2A34"
+    },
+    {
+      "name": "file_tile_windows",
+      "value": "#192835"
+    },
+    {
+      "name": "selected_tint",
+      "value": "#334F8CFF"
     }
   ]
 }

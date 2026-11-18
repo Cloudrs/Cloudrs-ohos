@@ -9,6 +9,7 @@ import { showApiFailureToast, showToast, showToastTips, ToastType } from "../../
 import { ApiErrorUtil, NETWORK_ERROR_MESSAGE } from "../../utils/ApiErrorUtil";
 import { ObjectItem } from "../../components/ObjectItem";
 import { FileSearchParam, ImagePreview, PreviewFile, VideoPreview } from "../../model/Params";
+import { FileSearchPage } from "../FileSearchPage";
 import { FileMenuType, MoreMenuType, ShowType, SortType } from "../../model/MenuModel";
 import { filePreview } from "@kit.PreviewKit";
 import { DetailData } from "../../model/DetailData";
@@ -17,7 +18,7 @@ import { CommonUtil, FileType } from "../../utils/CommonUtil";
 import { PathSelectSheet } from "../../components/PathSelectSheet";
 import { ObjectCopy, ObjectMove, ObjectSrc } from "../../model/net/ObjectParam";
 import { common } from "@kit.AbilityKit";
-import { BusinessError, deviceInfo, pasteboard, request } from "@kit.BasicServicesKit";
+import { BusinessError, SuppressWarnings, SuppressWarningsType, deviceInfo, pasteboard, request } from "@kit.BasicServicesKit";
 import { uniformTypeDescriptor } from "@kit.ArkData";
 import { window } from "@kit.ArkUI";
 import { picker } from '@kit.CoreFileKit';
@@ -27,22 +28,32 @@ import { FileModel, FileModelState } from "../../model/FileModel";
 import { SelectFileSheet } from '../../components/SelectFileSheet';
 import { uploadManager } from '../../utils/UploadManager';
 import { CloudBreakpoint, CloudThemeToken } from "../../model/CloudTheme";
+import { CloudMaterial } from "../../model/CloudMaterial";
 import { EmptyState } from "../../components/EmptyState";
 import { FileSystemUtil } from "../../utils/FileSystemUtil";
 import AppLogger from "../../utils/AppLogger";
+import { WindowMover } from "../../utils/WindowMover";
 import { showCloudActionDialog, showCloudConfirmDialog } from "../../utils/CloudDialogUtil";
 import { CloudRouter } from "../../utils/CloudRouter";
 import { TextPreviewEntry } from "../../utils/TextPreviewEntry";
 import { ActiveAccount } from "../../utils/ActiveAccount";
+import { ArchiveCapability } from "../../utils/ArchiveCapability";
+import { ArchiveTaskTracker } from "../../utils/ArchiveTaskTracker";
+import { ArchiveTaskBanner } from "../../components/ArchiveTaskBanner";
+import { ArchiveRules, ArchiveSourceName } from "../../utils/ArchiveRules";
+import { ArchiveCompressInput, ArchiveExtractInput, ArchiveSheet, ArchiveSheetMode } from "../../components/ArchiveSheet";
 import UserPreferences from "../../model/UserPreferences";
 import { PhotoBackupSettingsStore } from "../../model/PhotoBackupSettingsStore";
+import { SheetPhaseController } from "../../utils/SheetPhaseController";
 import UploadSessionRelief, { UploadSessionSummary } from "../../utils/UploadSessionRelief";
 import { DateFormatUtil } from "../../utils/DateFormatUtil";
-import { CloudIconButton } from "../../components/CloudIconButton";
 import {
   DividerShowType, HdsNavigation, HdsNavigationMenuItemOptions, HdsNavigationTitleMode, ScrollEffectType, hdsMaterial
 } from "@kit.UIDesignKit";
-import { LengthMetrics, SegmentButton, SegmentButtonItemTuple, SegmentButtonOptions } from "@kit.ArkUI";
+import {
+  curves, LengthMetrics, SegmentButton, SegmentButtonItemTuple, SegmentButtonOptions, SymbolGlyphModifier
+} from "@kit.ArkUI";
+import { GripSide, HoldingHandUtil } from "../../utils/HoldingHandUtil";
 import { Downloads, TransferAction } from "../../components/Downloads";
 import { Uploads } from "../../components/Uploads";
 import { saveImagesToAlbum, SaveAlbumResult } from "../../utils/PhotoSaveUtil";
@@ -50,6 +61,7 @@ import { harmonyShare, systemShare } from "@kit.ShareKit";
 import { KnockShareUtil } from "../../utils/KnockShareUtil";
 import { FileThumbSourceCache } from "../../utils/FileThumbSourceCache";
 import { FileGridLayout } from "../../utils/FileGridLayout";
+import { FILE_ICON_THEME_TILE, FileIcons } from "../../utils/FileIcons";
 
 const TAG = 'TabFiles';
 const INPUT_SHEET_TEXT_ID = 'tabFilesInputSheetText';
@@ -82,14 +94,32 @@ const CONFLICT_DIALOG_MAX_WIDTH: number = 420
 const BATCH_SHEET_SHOW_DELAY_MS: number = 400
 /** 面板一旦露面就至少驻留这么久，避免刚展开就被收起 */
 const BATCH_SHEET_MIN_VISIBLE_MS: number = 500
+/** 智感握姿换边：上传 FAB 横向滑过去的弹簧参数（与相册页切换胶囊一致） */
+const GRIP_SLIDE_RESPONSE: number = 0.45
+const GRIP_SLIDE_DAMPING: number = 0.8
+/** 换目录新列表滑入的缓动：快出慢停（减速曲线 0.2, 0, 0.2, 1） */
+const DIR_ENTER_CURVE_X1: number = 0.2
+const DIR_ENTER_CURVE_Y1: number = 0
+const DIR_ENTER_CURVE_X2: number = 0.2
+const DIR_ENTER_CURVE_Y2: number = 1
+// 「更多」菜单选中项行尾的对勾，所有项共用一个：主文字色、20 号、加粗到与左侧线性图标同笔画，
+// 品牌蓝的 24 号细勾在一片黑白灰里太跳
+const MORE_MENU_CHECK: SymbolGlyphModifier = new SymbolGlyphModifier($r('sys.symbol.checkmark'))
+  .fontSize(CloudThemeToken.iconXl)
+  .fontWeight(FontWeight.Bold)
+  .fontColor([CloudThemeToken.textPrimary])
 
-// Lifecycle phase of a bindSheet, driven by its
-// onWillAppear/onAppear/onWillDisappear/onDisappear callbacks.
-enum SheetPhase {
-  CLOSED,
-  OPENING,
-  OPEN,
-  CLOSING
+// 「更多」菜单项一律用系统 MenuItem 的标准写法（startIcon/content/labelInfo/symbolEndIcon）：
+// 自绘 builder 内容的菜单项在 PC 上鼠标移过去不出悬停预选框，标准写法的悬停、按压与键盘焦点由系统绘制
+@Extend(MenuItem)
+function moreMenuItemStyle() {
+  .contentFont({ size: CloudThemeToken.objectMenuTextSize, weight: FontWeight.Medium })
+  .contentFontColor(CloudThemeToken.textPrimary)
+  .labelFont({ size: CloudThemeToken.textSizeSmall })
+  .labelFontColor(CloudThemeToken.textSecondary)
+  // 系统 MenuItem 左内边距默认约 12，按原自绘项的边距和行高设置，菜单疏密不变
+  .padding({ left: CloudThemeToken.objectMenuHorizontalPadding })
+  .height(CloudThemeToken.menuItemLabelHeight)
 }
 
 interface BatchItemResult {
@@ -134,85 +164,6 @@ interface FileConflictRequest {
 interface ServerUploadSession {
   remotePath: string
   sessionId: string
-}
-
-// Drives a single bindSheet off its real lifecycle phase instead of the bound
-// flag (which stays true throughout the close animation). An open request that
-// arrives while the sheet is still closing is queued and replayed once it
-// finishes closing, instead of re-setting the flag mid-animation — which races
-// the close and ends up dismissing the sheet (so the tap does nothing). The
-// flag is only re-triggered (false→true) for a genuinely stale flag (true with
-// no visible sheet).
-class SheetPhaseController {
-  private phase: SheetPhase = SheetPhase.CLOSED
-  private reopenPending: boolean = false
-  /** 排队中的"稍后打开"，requestClose 要能把它撤销 */
-  private pendingOpenTimer: number = -1
-
-  requestOpen(getFlag: () => boolean, setFlag: (value: boolean) => void): void {
-    if (getFlag() && (this.phase === SheetPhase.OPEN || this.phase === SheetPhase.OPENING)) {
-      this.reopenPending = false
-      return
-    }
-    if (this.phase === SheetPhase.CLOSED) {
-      this.reopenPending = false
-      if (getFlag()) {
-        setFlag(false)
-        this.clearPendingOpen()
-        this.pendingOpenTimer = setTimeout(() => {
-          this.pendingOpenTimer = -1
-          setFlag(true)
-        }, 50)
-      } else {
-        setFlag(true)
-      }
-      return
-    }
-    this.reopenPending = true
-    setFlag(false)
-  }
-
-  /**
-   * 收起面板，并撤销一切待打开的意图。
-   *
-   * 直接把绑定量设 false 是不够的：requestOpen 可能已经排了个 50ms 后打开的
-   * 定时器，或标了 reopenPending，它们会在之后把面板重新拉起来——盖住此刻真正
-   * 要给用户看的那一层。想让路就得连意图一起撤掉。
-   */
-  requestClose(setFlag: (value: boolean) => void): void {
-    this.clearPendingOpen()
-    this.reopenPending = false
-    setFlag(false)
-  }
-
-  private clearPendingOpen(): void {
-    if (this.pendingOpenTimer >= 0) {
-      clearTimeout(this.pendingOpenTimer)
-      this.pendingOpenTimer = -1
-    }
-  }
-
-  onWillAppear(): void {
-    this.phase = SheetPhase.OPENING
-  }
-
-  onAppear(): void {
-    this.phase = SheetPhase.OPEN
-  }
-
-  onWillDisappear(): void {
-    this.phase = SheetPhase.CLOSING
-  }
-
-  onDisappear(setFlag: (value: boolean) => void, onClosed: () => void): void {
-    this.phase = SheetPhase.CLOSED
-    if (this.reopenPending) {
-      this.reopenPending = false
-      setTimeout(() => setFlag(true), 50)
-    } else {
-      onClosed()
-    }
-  }
 }
 
 PersistentStorage.persistProp(Constant.CURRENT_SHOW_TYPE, ShowType.SHOW_ICON)
@@ -285,6 +236,10 @@ export struct TabFiles {
   @Link overLap: boolean
   @Watch('onActiveChanged')
   @Prop isActive: boolean = true
+  // 宽屏（HomePage 侧栏布局）为 true：搜索页在本页内容区内原地打开，左侧导航栏保留；手机为 false，走 CloudRouter 整页推入
+  @Prop inlineSubPages: boolean = false
+  // 宽屏原地打开的搜索页参数，null 为未打开；文件列表留在底下不卸载，关掉搜索后滚动位置还在
+  @State inlineSearchParam: FileSearchParam | null = null
   // 首页常驻，切换账号不会重建本组件，靠这个信号丢弃上一账号的目录数据
   @Watch('onAccountChanged')
   @StorageProp(Constant.ACTIVE_ACCOUNT_SCOPE) accountScope: string = ''
@@ -292,8 +247,35 @@ export struct TabFiles {
   @StorageProp(Constant.TAB_BAR_HEIGHT) tabBarHeight: number = 0;
   @StorageProp(Constant.NAV_BOTTOM_RECT_HEIGHT) bottomRectHeight: number = 0;
   @StorageProp(Constant.KEYBOARD_HEIGHT_VP) keyboardHeightVp: number = 0;
+  // 当前账号能否压缩 / 解压，决定多选栏有没有「压缩」
+  @StorageProp(Constant.ARCHIVE_ENABLED) archiveEnabled: boolean = false
+  // 压缩 / 解压完成后的「目标文件夹有变化」信号（ArchiveTaskTracker 写）
+  @StorageProp(Constant.ARCHIVE_REFRESH_PATH) archiveRefreshPath: string = ''
+  @StorageProp(Constant.ARCHIVE_REFRESH_KIND) archiveRefreshKind: string = ''
+  @Watch('onArchiveRefresh')
+  @StorageProp(Constant.ARCHIVE_REFRESH_TICK) archiveRefreshTick: number = 0
+  // 压缩 / 解压面板
+  @State showArchiveSheet: boolean = false
+  @State archiveMode: ArchiveSheetMode = ArchiveSheetMode.COMPRESS
+  @State archiveDefaultName: string = ''
+  @State archiveTargetName: string = ''
+  @State archiveFocusTick: number = 0
+  private archiveSources: ObjectInfo[] = []
+  private archiveTarget?: ObjectInfo
+  private archiveSheetCtrl: SheetPhaseController = new SheetPhaseController()
   @StorageProp(Constant.WINDOW_WIDTH_VP) sheetLayoutWidth: number = 0;
   @StorageProp(Constant.SIDEBAR_VISIBLE) sidebarVisible: boolean = true;
+  // 2in1 隐藏系统标题栏后窗口三键浮在右上角，标题栏右侧菜单要给它让位；其它设备为 0
+  @StorageProp(Constant.TITLE_BUTTON_INSET_END) titleButtonInsetEnd: number = 0;
+  @State uploadFabPressed: boolean = false;
+  // 智感握姿：上传 FAB 默认在右下，识别到左手握持换到左下；只在「文件页可见 + 前台 + 开关打开」时订阅
+  @StorageProp(Constant.APP_IN_FOREGROUND) @Watch('syncHoldingHand') appInForeground: boolean = true;
+  @StorageProp(Constant.SMART_GRIP_ENABLED) @Watch('syncHoldingHand') smartGripEnabled: boolean = true;
+  @StorageProp(Constant.FILE_ICON_THEME) fileIconTheme: string = FILE_ICON_THEME_TILE
+  @State fabSide: GripSide = GripSide.RIGHT;
+  // FAB 所在容器宽度，换到左侧时据此算横移距离
+  @State fabAreaWidth: number = 0;
+  private readonly onGripSide = (side: GripSide): void => { this.moveFab(side); };
   @StorageLink(Constant.CURRENT_SHOW_TYPE) showType: ShowType = ShowType.SHOW_ICON
   @StorageLink(Constant.CURRENT_SORT_TYPE) sortType: SortType = SortType.SORT_BY_NAME
   @StorageLink(Constant.CURRENT_SORT_TYPE_RESERVE) sortTypeReverse: Map<SortType, boolean> = new Map([])
@@ -305,7 +287,6 @@ export struct TabFiles {
   @Provide thumbSource: Map<string, string> = new Map()
   @State isRefreshing:boolean = false
   @State showObjectDetail: boolean = false
-  @State visibleSheetCount: number = 0
   private detailSheetCtrl: SheetPhaseController = new SheetPhaseController()
   private selectFileSheetCtrl: SheetPhaseController = new SheetPhaseController()
   private inputSheetCtrl: SheetPhaseController = new SheetPhaseController()
@@ -328,8 +309,16 @@ export struct TabFiles {
 
   @State downloadingCount: number = 0;
   @State uploadingCount: number = 0;
-  @State albumSaving: boolean = false;
-  @State albumSaveText: string = '';
+  @State albumSaveVisible: boolean = false
+  @State albumSaveDone: number = 0
+  @State albumSaveTotal: number = 0
+  private albumSaveRunning: boolean = false
+  private albumSaveSheetCtrl: SheetPhaseController = new SheetPhaseController()
+  /** 延迟弹面板的定时器，同批量操作面板：存得够快就不弹 */
+  private albumSaveShowTimer: number = -1
+  /** 兑现最短驻留后再收起的定时器；在等的期间重复收起请求直接忽略 */
+  private albumSaveCloseTimer: number = -1
+  private albumSaveShownAt: number = 0
   @State batchOperationVisible: boolean = false
   @State batchOperationTitle: string = ''
   @State batchOperationTotal: number = 0
@@ -374,9 +363,16 @@ export struct TabFiles {
   @State inputTitle: string|Resource = ''
   @State inputPlaceholder: string|Resource = ''
   @State inputValue: string = ''
+  // 新建 / 重命名输入框与分享提取码输入框是否聚焦：聚焦时描边换主色
+  @State inputSheetFocused: boolean = false
+  @State sharePasswordFocused: boolean = false
   @State gridWidth: number = 0
   @State headerCollapseProgress: number = 0
   @State refreshPullOffset: number = 0
+  // 换目录过渡（见 getFileList）：旧列表变淡并锁点击，新列表按进入方向滑入
+  @State dirSwitching: boolean = false
+  @State dirListOpacity: number = 1
+  @State dirListOffsetX: number = 0
   @State currentUser: string = ''
   @State currentUrl: string = ''
   @State isMultiSelectMode: boolean = false
@@ -395,7 +391,14 @@ export struct TabFiles {
   @State selectCapsuleOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
     buttons: [{ text: $r('app.string.task_download') }, { text: $r('app.string.task_upload') }] as SegmentButtonItemTuple,
     multiply: false,
-    backgroundBlurStyle: BlurStyle.BACKGROUND_THICK
+    backgroundBlurStyle: BlurStyle.BACKGROUND_THICK,
+    // 默认上下 4vp（实际被最小高度撑到约 32vp），加到 10vp 让整条约 40vp 高，便于点按
+    buttonPadding: {
+      top: CloudThemeToken.transferSegmentButtonPaddingVertical,
+      bottom: CloudThemeToken.transferSegmentButtonPaddingVertical,
+      left: CloudThemeToken.spacingXl,
+      right: CloudThemeToken.spacingXl
+    }
   })
   @State selectedIndexes: number[] = [CloudThemeToken.primarySegmentIndex]
   private inputRenameIndex: number = -1
@@ -416,12 +419,15 @@ export struct TabFiles {
   private shareRefreshTimer: number = -1
   private initialFileListRequested: boolean = false
   private loadingFilePath: string = ''
+  // 换目录时转圈的兜底计时：超过 dirSwitchLoadingDelay 数据还没回来才清空旧列表、出整页转圈
+  private dirLoadingTimer: number = -1
   // 当前列表数据属于哪个账号，用来识别账号切换并丢弃迟到的旧账号响应
   private loadedAccountScope: string = ''
   // 列表在本页不可见时加载完成，缩略图请求被推迟到本页重新变为活动时
   private thumbsDeferredUntilActive: boolean = false
 
   private onActiveChanged(): void {
+    this.syncHoldingHand()
     if (!this.isActive) {
       if (this.thumbQueueTimer >= 0) {
         clearTimeout(this.thumbQueueTimer)
@@ -443,6 +449,8 @@ export struct TabFiles {
     if (this.dirDataSource.totalCount() > 0 || this.fileDataSource.totalCount() > 0) {
       this.scheduleShareLinksRefresh()
     }
+    // 压缩权限没问出结果（网络抖动）就每次切回本页再问；已有结论或正在问时是空操作
+    ArchiveCapability.refresh(this.loadedAccountScope)
   }
 
   /**
@@ -456,6 +464,9 @@ export struct TabFiles {
     }
     AppLogger.info(TAG, `account switched, reload root directory`)
     this.loadedAccountScope = scope
+    ArchiveCapability.clear()
+    ArchiveCapability.refresh(scope)
+    ArchiveTaskTracker.clear()
     this.exitMultiSelectMode()
     this.cancelScheduledShareRefresh()
     this.shareLinks = []
@@ -512,28 +523,10 @@ export struct TabFiles {
     return this.downloadingCount + this.uploadingCount
   }
 
-  // Dim is driven by sheets actually on screen (onAppear/onDisappear), not by
-  // the request flags — a flag can get stuck true when a sheet open request is
-  // dropped mid context-menu dismissal, which used to leave the title buttons
-  // permanently gray.
-  private shouldDimFileTitleActions(): boolean {
-    return this.visibleSheetCount > 0
-  }
-
-  private markSheetVisible(): void {
-    this.visibleSheetCount += 1
-  }
-
-  private markSheetHidden(): void {
-    this.visibleSheetCount = Math.max(0, this.visibleSheetCount - 1)
-  }
-
+  // HDS 返回键与菜单键底色：置透明露出 HDS 标题栏材质（效果随设备档位由系统自适应），<26 保留 surfaceSubtle 实色。
+  // 半模态打开时不再手动置灰：bindSheet 自带的模态遮罩会连标题栏一起压暗，且随开关动画同步淡入淡出
   private getFileTitleActionBackground(): ResourceColor {
-    return this.shouldDimFileTitleActions() ? '#1AFFFFFF' : CloudThemeToken.surfaceSubtle
-  }
-
-  private getFileTitleActionIconColor(): ResourceColor {
-    return this.shouldDimFileTitleActions() ? '#33111827' : CloudThemeToken.textPrimary
+    return CloudMaterial.materialSurface(CloudThemeToken.surfaceSubtle)
   }
 
   private getSearchMenuItem(): HdsNavigationMenuItemOptions {
@@ -627,7 +620,7 @@ export struct TabFiles {
 
   private openFileSearchPage(): void {
     const objects = this.objectsInfo.dirObjects.concat(this.objectsInfo.fileObjects)
-    CloudRouter.push(Constant.FILE_SEARCH_PAGE, new FileSearchParam(this.currentPath, objects,
+    const param = new FileSearchParam(this.currentPath, objects,
       (item: ObjectInfo) => {
         this.onSearchResultOpen(item)
       },
@@ -639,7 +632,29 @@ export struct TabFiles {
       this.thumbSource,
       () => {
         this.getFileList(true, this.currentPath)
-      }))
+      })
+    // 宽屏在本页内容区内原地打开，左侧导航栏保留（同「我的」的设置类二级页）；手机整页推入
+    if (this.inlineSubPages) {
+      this.inlineSearchParam = param
+      return
+    }
+    CloudRouter.push(Constant.FILE_SEARCH_PAGE, param)
+  }
+
+  private isInlineSearchVisible(): boolean {
+    return this.inlineSearchParam !== null
+  }
+
+  private closeInlineSearch(): void {
+    this.inlineSearchParam = null
+  }
+
+  // 原地打开的搜索页标题栏起始内边距：宽屏侧栏收起时让出 HomePage 的悬浮折叠键，否则用 HDS 默认
+  private getInlineSearchTitleStartPadding(): number {
+    if (!this.sidebarVisible) {
+      return CloudThemeToken.spacingCard + CloudThemeToken.sideBarToggleSize + CloudThemeToken.spacingSection
+    }
+    return -1
   }
 
   private onSearchResultOpen(item: ObjectInfo): void {
@@ -662,13 +677,6 @@ export struct TabFiles {
     const allObjects = item.type === Constant.OBJECT_DIR_TYPE ?
     this.objectsInfo.dirObjects : this.objectsInfo.fileObjects
     return allObjects.findIndex((object: ObjectInfo) => object.id === item.id)
-  }
-
-  private getSortIcon(type: SortType): Resource {
-    if (this.sortType !== type) {
-      return $r('app.media.ic_sort_arrow_up')
-    }
-    return this.isSortTypeReverse(type) ? $r('app.media.ic_sort_arrow_down') : $r('app.media.ic_sort_arrow_up')
   }
 
   private toggleFileShowType(): void {
@@ -873,20 +881,50 @@ export struct TabFiles {
     return $r('app.media.ic_back')
   }
 
-  getFileTitleStackLeftPadding(): number {
-    // 返回按钮已经内嵌到 Row 里，padding 只管基础边距 + sidebar 折叠时给折叠按钮让位
-    let pad = CloudThemeToken.filesTitleHorizontalPadding
-    const bp = CloudThemeToken.getBreakpoint(this.sheetLayoutWidth)
-    if (CloudThemeToken.isWideBreakpoint(bp) && !this.sidebarVisible) {
-      pad += CloudThemeToken.sideBarToggleSize + CloudThemeToken.spacingCard
+  // 宽屏侧栏收起时，HomePage 折叠键悬浮在内容最左；给整条标题栏加起始 padding，
+  // 把 HDS 返回键整体右推、躲开折叠键（spike）
+  // HDS 返回键的起始 padding：把返回键从内容左缘/折叠键处右推、留出呼吸边距。
+  // 根目录无返回键返回 0
+  getFileTitleBarStartPadding(): number {
+    // 需要起始边距的情形：非根目录（有返回键）或多选态（用 HDS 原生标题「已选 N 项」，
+    // 也从内容左缘起排、会贴边）。根目录的普通态标题走 stackBuilder，另有 padding
+    if (this.isRoot && !this.isMultiSelectMode) {
+      return 0
     }
-    return pad
+    const bp = CloudThemeToken.getBreakpoint(this.sheetLayoutWidth)
+    // 宽屏 + 侧栏收起：让开 HomePage 折叠键（左距 spacingCard + 键宽）再留一段间隙
+    if (CloudThemeToken.isWideBreakpoint(bp) && !this.sidebarVisible) {
+      return CloudThemeToken.spacingCard + CloudThemeToken.sideBarToggleSize + CloudThemeToken.spacingSection
+    }
+    // 其余（宽屏展开 / 窄屏）：留出呼吸边距，避免贴屏幕边或侧栏分隔线
+    return CloudThemeToken.spacingPage
+  }
+
+  // stackBuilder 标题的左 padding。stackBuilder 不随 titleBar.padding.start 平移，
+  // 需绝对定位到「折叠键/返回键之后」，与 getFileTitleBarStartPadding 保持一致
+  getFileTitleStackLeftPadding(): number {
+    const gap = CloudThemeToken.spacingSection
+    if (this.isRoot) {
+      // 无返回键：宽屏收起时让开折叠键，其余基础边距
+      const bp = CloudThemeToken.getBreakpoint(this.sheetLayoutWidth)
+      if (CloudThemeToken.isWideBreakpoint(bp) && !this.sidebarVisible) {
+        return CloudThemeToken.spacingCard + CloudThemeToken.sideBarToggleSize + gap
+      }
+      return CloudThemeToken.filesTitleHorizontalPadding
+    }
+    // 有返回键：标题接在返回键（起点由 padding.start 决定）之后
+    return this.getFileTitleBarStartPadding() + CloudThemeToken.iconButtonSize + gap
   }
 
   // FAB 底部 margin：手机端浮在底部 tab bar 之上 + 间距；wide 端无 tab bar，靠 safe area 即可
   getFabBottomMargin(): number {
     const bp = CloudThemeToken.getBreakpoint(this.sheetLayoutWidth)
-    if (this.isMultiSelectMode || CloudThemeToken.isWideBreakpoint(bp)) {
+    if (CloudThemeToken.isWideBreakpoint(bp)) {
+      // 宽屏：底边与左侧侧栏的账号卡齐平（同为 spacingCard）。手势导航条在屏幕底部正中，
+      // 碰不到靠边的按钮，不必再让出它的高度
+      return CloudThemeToken.spacingCard
+    }
+    if (this.isMultiSelectMode) {
       return this.bottomRectHeight + CloudThemeToken.spacingPage
     }
     return this.bottomRectHeight + CloudThemeToken.hdsTabBarBottomMargin +
@@ -894,7 +932,9 @@ export struct TabFiles {
   }
 
   getFileTitleStackRightPadding(): number {
-    return CloudThemeToken.filesTitleHorizontalPadding + CloudThemeToken.rowHeight5xl * this.getFileTitleMenu().length
+    // 菜单按钮已因 2in1 窗口三键左移 titleButtonInsetEnd，标题区（兼拖动区）同步让开，免得盖住菜单按钮抢点击
+    return CloudThemeToken.filesTitleHorizontalPadding + CloudThemeToken.rowHeight5xl * this.getFileTitleMenu().length +
+      this.titleButtonInsetEnd
   }
 
   getStorageHeaderTranslateY(): number {
@@ -934,6 +974,11 @@ export struct TabFiles {
 
   onBackPressedCallback(): boolean {
     console.debug(TAG, 'onBackPressedCallback ....')
+    // 宽屏原地打开的搜索页先退回文件页
+    if (this.isInlineSearchVisible()) {
+      this.closeInlineSearch()
+      return true
+    }
     if (this.currentPath === '/') {
       return false
     }
@@ -945,6 +990,7 @@ export struct TabFiles {
   aboutToAppear() {
     this.loadCurrentUser()
     this.loadedAccountScope = ActiveAccount.current()
+    ArchiveCapability.refresh(this.loadedAccountScope)
     this.fileDataSource.onDataGet = (index: number, item: ObjectInfo) => {
       //console.debug(TAG, `onDataGet: index:${index}`)
       this.getThumbFile(index, item)
@@ -958,12 +1004,53 @@ export struct TabFiles {
       this.restoreTransfers()
     }
     this.registerKnockReceive()
+    HoldingHandUtil.mirrorEnabled()
+    this.syncHoldingHand()
   }
 
   aboutToDisappear(): void {
+    this.cancelDirLoadingTimer()
+    HoldingHandUtil.stop(this.onGripSide)
     this.unregisterKnockReceive()
     // 兜底:组件销毁时详情面板可能未走完关闭流程,监听未及反注册
     harmonyShare.off('knockShare', this.detailKnockShareCallback)
+  }
+
+  /** 按「文件页可见 + 前台 + 开关」增减智感握姿订阅；关掉开关时 FAB 回到默认右侧。 */
+  private syncHoldingHand(): void {
+    if (!this.smartGripEnabled) {
+      HoldingHandUtil.stop(this.onGripSide)
+      this.moveFab(GripSide.RIGHT)
+      return
+    }
+    if (this.isActive && this.appInForeground) {
+      HoldingHandUtil.start(this.onGripSide)
+    } else {
+      HoldingHandUtil.stop(this.onGripSide)
+    }
+  }
+
+  // 换边：弹簧曲线横向滑过去（同相册页切换胶囊），中途握姿再变时弹簧从当前位置直接转向
+  private moveFab(side: GripSide): void {
+    if (side === this.fabSide) {
+      return
+    }
+    // 页面不可见时直接换边，没必要播动画
+    if (!this.isActive) {
+      this.fabSide = side
+      return
+    }
+    this.getUIContext().animateTo({ curve: curves.springMotion(GRIP_SLIDE_RESPONSE, GRIP_SLIDE_DAMPING) }, () => {
+      this.fabSide = side
+    })
+  }
+
+  /** 左侧时的横移量：落点固定在右侧，向左平移「容器宽 - 按钮宽 - 两侧边距」。 */
+  private fabOffsetX(): number {
+    if (this.fabSide === GripSide.RIGHT) {
+      return 0
+    }
+    return -Math.max(0, this.fabAreaWidth - CloudThemeToken.iconBox3xl - CloudThemeToken.spacingPage * 2)
   }
 
   // ---- 碰一碰沙箱接收(平板/2in1 作为接收端):手机轻碰屏幕,文件进沙箱后自动上传到当前目录 ----
@@ -1443,13 +1530,18 @@ export struct TabFiles {
       return
     }
     this.loadingFilePath = path
-    const isSamePath = path === this.currentPath
+    const previousPath = this.currentPath
+    const isSamePath = path === previousPath
     if (!isSamePath) {
       AppLogger.info(TAG, `enter dir ${path}`)
       this.exitMultiSelectMode()
     }
     const hasVisibleData = this.dirDataSource.totalCount() > 0 || this.fileDataSource.totalCount() > 0
     const shouldKeepContent = isRefresh && isSamePath && hasVisibleData
+    // 换目录（账号切换时 currentPath 已清空，不算）：旧列表先留着变淡，数据回来再换掉并按方向滑入；
+    // 内网几十毫秒就回来，不再先清空闪一下整页转圈。慢的话由 beginDirSwitch 的兜底计时出转圈
+    const switchesDir = !isSamePath && previousPath.length > 0
+    const enterDirection = this.dirEnterDirection(previousPath, path)
     if (path === '/') {
       this.isRoot = true
     }
@@ -1470,15 +1562,17 @@ export struct TabFiles {
         if (requestScope !== this.loadedAccountScope) {
           return
         }
-        this.filePageState = shouldKeepContent ? FilePageState.IDLE : FilePageState.LOADING
-        if (isRefresh && !shouldKeepContent) {
-          this.dirDataSource.clear()
-          this.fileDataSource.clear()
-          this.thumbImage = new Map()
-          this.thumbSource = FileThumbSourceCache.snapshot(this.getThumbScopeKey())
-          this.resetThumbQueue()
-          this.resetHeaderScrollState()
-          this.scrollerForList.scrollEdge(Edge.Start)
+        this.cancelDirLoadingTimer()
+        if (shouldKeepContent) {
+          this.filePageState = FilePageState.IDLE
+        } else if (switchesDir) {
+          this.beginDirSwitch(path)
+        } else {
+          this.endDirSwitch()
+          this.filePageState = FilePageState.LOADING
+          if (isRefresh) {
+            this.clearDirectoryContent()
+          }
         }
       },
       onSuccess: (data: DirectoryInfo) => {
@@ -1487,9 +1581,20 @@ export struct TabFiles {
           settle()
           return
         }
+        if (path !== this.currentPath) {
+          // 等待期间又换到了别的目录，这是被跳过那一层的迟到响应，不能把列表换成它
+          AppLogger.info(TAG, 'drop stale file list response')
+          settle()
+          return
+        }
+        this.cancelDirLoadingTimer()
         this.loadingFilePath = ''
         if (!shouldKeepContent) {
           this.searchKeyword = ''
+          if (switchesDir) {
+            // 旧目录的列表留到这时才换掉（兜底转圈已出过的话这里是空清一次）
+            this.clearDirectoryContent()
+          }
         }
         this.subTitle = data.policy.name
         this.objectsInfo = new DirFileInfo(data.parent, data.objects, data.policy)
@@ -1500,6 +1605,9 @@ export struct TabFiles {
         this.isRefreshing = false
         this.refreshPullOffset = CloudThemeToken.zero
         this.filePageState = FilePageState.IDLE
+        if (!shouldKeepContent) {
+          this.playDirEnter(switchesDir ? enterDirection : 0)
+        }
         this.scheduleShareLinksRefresh()
         if (fromPullRefresh) {
           showToast('刷新成功')
@@ -1507,11 +1615,17 @@ export struct TabFiles {
         settle()
       },
       onFailure: (msg) => {
-        if (requestScope !== this.loadedAccountScope) {
+        if (requestScope !== this.loadedAccountScope || path !== this.currentPath) {
           settle()
           return
         }
+        this.cancelDirLoadingTimer()
         this.loadingFilePath = ''
+        if (switchesDir) {
+          // 同原来：换目录失败时旧目录的列表不留，标题已是新目录，出失败页
+          this.clearDirectoryContent()
+        }
+        this.endDirSwitch()
         if (ApiErrorUtil.isNetworkMessage(msg)) {
           showToast(NETWORK_ERROR_MESSAGE)
         } else {
@@ -1525,6 +1639,76 @@ export struct TabFiles {
       }
       })
     })
+  }
+
+  /** 换目录的方向：进子目录 1（新列表从右滑入）、回上级 -1（从左）、跳到别的分支 0（只淡入） */
+  private dirEnterDirection(from: string, to: string): number {
+    if (from.length === 0 || from === to) {
+      return 0
+    }
+    const asParent = (dir: string): string => dir.endsWith('/') ? dir : `${dir}/`
+    if (to.startsWith(asParent(from))) {
+      return 1
+    }
+    if (from.startsWith(asParent(to))) {
+      return -1
+    }
+    return 0
+  }
+
+  // 换目录开始：旧列表变淡并锁点击，等新数据；超过 dirSwitchLoadingDelay 还没回来才清空旧列表、出整页转圈
+  private beginDirSwitch(path: string): void {
+    this.dirSwitching = true
+    this.getUIContext().animateTo({ duration: CloudThemeToken.dirSwitchDimDuration, curve: Curve.EaseOut }, () => {
+      this.dirListOpacity = CloudThemeToken.dirSwitchDimOpacity
+    })
+    this.dirLoadingTimer = setTimeout(() => {
+      this.dirLoadingTimer = -1
+      if (this.loadingFilePath !== path) {
+        return
+      }
+      this.clearDirectoryContent()
+      this.endDirSwitch()
+      this.filePageState = FilePageState.LOADING
+    }, CloudThemeToken.dirSwitchLoadingDelay)
+  }
+
+  private cancelDirLoadingTimer(): void {
+    if (this.dirLoadingTimer >= 0) {
+      clearTimeout(this.dirLoadingTimer)
+      this.dirLoadingTimer = -1
+    }
+  }
+
+  private endDirSwitch(): void {
+    this.dirSwitching = false
+    this.dirListOpacity = CloudThemeToken.fullOpacity
+    this.dirListOffsetX = CloudThemeToken.zero
+  }
+
+  // 新目录的数据落地：列表从进入方向错开一段、透明起步，滑回原位并淡入（direction 为 0 时只淡入）
+  private playDirEnter(direction: number): void {
+    this.dirSwitching = false
+    this.dirListOpacity = CloudThemeToken.zero
+    this.dirListOffsetX = direction * CloudThemeToken.dirSwitchEnterOffset
+    this.getUIContext().animateTo({
+      duration: CloudThemeToken.dirSwitchEnterDuration,
+      curve: curves.cubicBezierCurve(DIR_ENTER_CURVE_X1, DIR_ENTER_CURVE_Y1, DIR_ENTER_CURVE_X2, DIR_ENTER_CURVE_Y2)
+    }, () => {
+      this.dirListOpacity = CloudThemeToken.fullOpacity
+      this.dirListOffsetX = CloudThemeToken.zero
+    })
+  }
+
+  // 清掉当前目录的列表、缩略图与滚动位置，换目录或整页重拉前调用
+  private clearDirectoryContent(): void {
+    this.dirDataSource.clear()
+    this.fileDataSource.clear()
+    this.thumbImage = new Map()
+    this.thumbSource = FileThumbSourceCache.snapshot(this.getThumbScopeKey())
+    this.resetThumbQueue()
+    this.resetHeaderScrollState()
+    this.scrollerForList.scrollEdge(Edge.Start)
   }
 
   private beginBatchOperation(title: string, total: number,
@@ -2121,6 +2305,7 @@ export struct TabFiles {
    * bindSheet 抢同一件事，而两者根本不在一套事件体系里。交给 promptAction 之后，
    * 层级排序由系统负责，也不必再写"冲突时先收起进度面板"这类互斥编排。
    */
+  @SuppressWarnings({ rules: [SuppressWarningsType.COMPATIBILITY] })
   private openFileConflictDialog(): void {
     if (this.fileConflictDialogId >= 0) {
       return
@@ -2134,6 +2319,8 @@ export struct TabFiles {
       autoCancel: false,
       maskColor: 'rgba(0, 0, 0, 0.55)',
       backgroundColor: Color.Transparent,
+      // 26+ 由系统弹窗材质托底，内容根容器按档位让位
+      systemMaterial: CloudMaterial.dialogMaterial(),
       cornerRadius: CloudThemeToken.controlRadiusXl,
       width: this.fileConflictDialogWidth()
     })
@@ -2151,7 +2338,12 @@ export struct TabFiles {
       return
     }
     this.fileConflictDialogId = -1
-    this.getUIContext().getPromptAction().closeCustomDialog(dialogId)
+    // 弹窗已被系统关掉（返回手势、页面销毁等）时 closeCustomDialog 会同步抛错，不捕获会直接闪退
+    try {
+      this.getUIContext().getPromptAction().closeCustomDialog(dialogId)
+    } catch (err) {
+      AppLogger.warn(TAG, `close conflict dialog failed: ${(err as BusinessError).code ?? err}`)
+    }
   }
 
   /** 窄屏留边，宽屏封顶，避免平板上拉成一条 */
@@ -2194,6 +2386,10 @@ export struct TabFiles {
           }
           .width('100%')
           .height('100%')
+          // 换目录过渡：旧列表变淡并锁点击，新列表滑入（Grid 上挂了隐式 .animation，过渡属性放在外层）
+          .opacity(this.dirListOpacity)
+          .translate({ x: this.dirListOffsetX })
+          .hitTestBehavior(this.dirSwitching ? HitTestMode.None : HitTestMode.Default)
           .refreshOffset(CloudThemeToken.refreshOffset)
           .pullToRefresh(true)
           .onOffsetChange((offset: number) => {
@@ -2223,50 +2419,65 @@ export struct TabFiles {
             this.searchEmptyState()
           }
 
-          Button() {
-            Image($r('app.media.ic_arrowshape_up'))
-              .width(CloudThemeToken.icon3xl)
-              .height(CloudThemeToken.icon3xl)
-              .fillColor(CloudThemeToken.onPrimary)
-          }
-          .width(CloudThemeToken.iconBox3xl)
-          .height(CloudThemeToken.rowHeight4xl)
-          .borderRadius(CloudThemeToken.actionRadiusForWidth(this.sheetLayoutWidth,
-            CloudThemeToken.controlRadiusRoundXl))
-          .backgroundColor(CloudThemeToken.primary)
-          .margin({ right: CloudThemeToken.spacingPage, bottom: this.getFabBottomMargin() })
-          .onClick(() => { this.openSelectFileSheet() })
+          this.uploadFab()
         }
         .width('100%')
         .height('100%')
+        .onAreaChange((_old: Area, area: Area) => {
+          const width = Number(area.width)
+          if (Math.abs(width - this.fabAreaWidth) > 0.5) {
+            this.fabAreaWidth = width
+          }
+        })
+
+        // 压缩 / 解压浮条：停在上传按钮上方，不挡按钮；多选时让位给多选栏
+        if (!this.isMultiSelectMode) {
+          Column() {
+            ArchiveTaskBanner()
+          }
+          .width('100%')
+          .padding({
+            left: CloudThemeToken.pagePadding,
+            right: CloudThemeToken.pagePadding,
+            bottom: this.getFabBottomMargin() + CloudThemeToken.rowHeight4xl + CloudThemeToken.archiveBannerBottomGap
+          })
+          .hitTestBehavior(HitTestMode.Transparent)
+        }
 
         if (this.isMultiSelectMode) {
           this.multiSelectActionBar()
         }
 
-        if (this.showFileMoreMenu) {
-          this.fileMoreMenuOverlay()
+        // 宽屏原地打开的搜索页：盖住文件列表（含 FAB、多选栏），文件页标题栏同时隐藏，由搜索页自带的标题栏接管
+        if (this.inlineSearchParam !== null) {
+          FileSearchPage({
+            routeParam: this.inlineSearchParam,
+            titleStartPadding: this.getInlineSearchTitleStartPadding(),
+            onClose: () => this.closeInlineSearch()
+          })
+            .width('100%')
+            .height('100%')
         }
 
-        if (this.albumSaving) {
-          this.albumSavingOverlay()
-        }
+        this.fileMoreMenuAnchor()
 
         Column()
           .width(CloudThemeToken.zero)
           .height(CloudThemeToken.zero)
           .bindSheet($$this.showObjectDetail, this.detailBindSheet(), {
             detents: [SheetSize.FIT_CONTENT],
+            // 宽屏居中弹窗不认 detents，高度单独给成按内容，否则固定高、内容下方大片留白
+            height: SheetSize.FIT_CONTENT,
             title: { title: $r('app.string.detail_title') },
             showClose: true,
-            backgroundColor: CloudThemeToken.background,
+            backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.background),
+            systemMaterial: CloudMaterial.sheetMaterial(),
             preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
             width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
             onWillAppear: () => {
               this.detailSheetCtrl.onWillAppear()
             },
             onAppear: () => {
-              this.markSheetVisible()
               this.detailSheetCtrl.onAppear()
               harmonyShare.on('knockShare', this.detailKnockShareCallback)
             },
@@ -2274,7 +2485,6 @@ export struct TabFiles {
               this.detailSheetCtrl.onWillDisappear()
             },
             onDisappear: () => {
-              this.markSheetHidden()
               harmonyShare.off('knockShare', this.detailKnockShareCallback)
               this.detailSheetCtrl.onDisappear((value: boolean) => {
                 this.showObjectDetail = value
@@ -2289,23 +2499,24 @@ export struct TabFiles {
           .height(CloudThemeToken.zero)
           .bindSheet($$this.showSelectFileSheet, this.selectFileSheetBuilder(), {
             detents: [SheetSize.FIT_CONTENT],
+            // 宽屏居中弹窗不认 detents，高度单独给成按内容，否则固定高、内容下方大片留白
+            height: SheetSize.FIT_CONTENT,
             title: { title: $r('app.string.upload') },
             showClose: true,
-            backgroundColor: CloudThemeToken.background,
+            backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.background),
+            systemMaterial: CloudMaterial.sheetMaterial(),
             preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
             width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
             onWillAppear: () => {
               this.selectFileSheetCtrl.onWillAppear()
             },
             onAppear: () => {
-              this.markSheetVisible()
               this.selectFileSheetCtrl.onAppear()
             },
             onWillDisappear: () => {
               this.selectFileSheetCtrl.onWillDisappear()
             },
             onDisappear: () => {
-              this.markSheetHidden()
               this.selectFileSheetCtrl.onDisappear((value: boolean) => {
                 this.showSelectFileSheet = value
               }, () => {
@@ -2319,19 +2530,21 @@ export struct TabFiles {
           .height(CloudThemeToken.zero)
           .bindSheet($$this.showInputSheet, this.inputSheetBuilder(), {
             detents: [SheetSize.FIT_CONTENT],
+            // 宽屏居中弹窗不认 detents，高度单独给成按内容，否则固定高、内容下方大片留白
+            height: SheetSize.FIT_CONTENT,
             title: { title: this.inputTitle },
             showClose: true,
             // 单挡 FIT_CONTENT 下系统避让只保证光标可见，按钮仍被键盘挡住；
             // 改为关闭系统避让，由内容 padding 跟随键盘高度手动避让（见 inputSheetBuilder）
             keyboardAvoidMode: SheetKeyboardAvoidMode.NONE,
-            backgroundColor: CloudThemeToken.background,
+            backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.background),
+            systemMaterial: CloudMaterial.sheetMaterial(),
             preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
             width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
             onWillAppear: () => {
               this.inputSheetCtrl.onWillAppear()
             },
             onAppear: () => {
-              this.markSheetVisible()
               this.inputSheetCtrl.onAppear()
               // 入场动画结束后再聚焦拉起键盘，动画期间弹键盘会错过 sheet 的避让时机
               this.applyInputSheetSelection()
@@ -2340,7 +2553,6 @@ export struct TabFiles {
               this.inputSheetCtrl.onWillDisappear()
             },
             onDisappear: () => {
-              this.markSheetHidden()
               this.inputSheetCtrl.onDisappear((value: boolean) => {
                 this.showInputSheet = value
               }, () => {
@@ -2353,25 +2565,58 @@ export struct TabFiles {
         Column()
           .width(CloudThemeToken.zero)
           .height(CloudThemeToken.zero)
+          .bindSheet($$this.showArchiveSheet, this.archiveSheetBuilder(), {
+            detents: [SheetSize.FIT_CONTENT],
+            height: SheetSize.FIT_CONTENT,
+            title: { title: this.archiveMode === ArchiveSheetMode.COMPRESS ? '压缩' : '解压缩' },
+            showClose: true,
+            keyboardAvoidMode: SheetKeyboardAvoidMode.NONE,
+            backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.background),
+            systemMaterial: CloudMaterial.sheetMaterial(),
+            preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
+            width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
+            onWillAppear: () => {
+              this.archiveSheetCtrl.onWillAppear()
+            },
+            onAppear: () => {
+              this.archiveSheetCtrl.onAppear()
+              this.archiveFocusTick++
+            },
+            onWillDisappear: () => {
+              this.archiveSheetCtrl.onWillDisappear()
+            },
+            onDisappear: () => {
+              this.archiveSheetCtrl.onDisappear((value: boolean) => {
+                this.showArchiveSheet = value
+              }, () => {
+                this.showArchiveSheet = false
+              })
+            }
+          })
+
+        Column()
+          .width(CloudThemeToken.zero)
+          .height(CloudThemeToken.zero)
           .bindSheet($$this.showShareSheet, this.shareSheetBuilder(), {
             detents: [SheetSize.FIT_CONTENT],
+            // 宽屏居中弹窗不认 detents，高度单独给成按内容，否则固定高、内容下方大片留白
+            height: SheetSize.FIT_CONTENT,
             title: { title: this.shareLinkText.length > 0 ? '分享链接' : '创建分享' },
             showClose: true,
-            backgroundColor: CloudThemeToken.background,
+            backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.background),
+            systemMaterial: CloudMaterial.sheetMaterial(),
             preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
             width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
             onWillAppear: () => {
               this.shareSheetCtrl.onWillAppear()
             },
             onAppear: () => {
-              this.markSheetVisible()
               this.shareSheetCtrl.onAppear()
             },
             onWillDisappear: () => {
               this.shareSheetCtrl.onWillDisappear()
             },
             onDisappear: () => {
-              this.markSheetHidden()
               this.shareSheetCtrl.onDisappear((value: boolean) => {
                 this.showShareSheet = value
               }, () => {
@@ -2388,8 +2633,11 @@ export struct TabFiles {
           .width(CloudThemeToken.zero)
           .height(CloudThemeToken.zero)
           .bindSheet($$this.showTransportSheet, this.transportSheetBuilder(), {
-            backgroundColor: CloudThemeToken.surface,
-            title: { title: $r('app.string.transport_title') },
+            // 默认半屏，上拉（或列表上滑）切到全屏，同「关于」；宽屏居中弹窗不认 detents
+            detents: [SheetSize.MEDIUM, SheetSize.LARGE],
+            backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.surface),
+            systemMaterial: CloudMaterial.sheetMaterial(),
+            title: () => { this.transportSheetTitle() },
             showClose: true,
             preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
             width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
@@ -2397,14 +2645,12 @@ export struct TabFiles {
               this.transportSheetCtrl.onWillAppear()
             },
             onAppear: () => {
-              this.markSheetVisible()
               this.transportSheetCtrl.onAppear()
             },
             onWillDisappear: () => {
               this.transportSheetCtrl.onWillDisappear()
             },
             onDisappear: () => {
-              this.markSheetHidden()
               this.transportSheetCtrl.onDisappear((value: boolean) => {
                 this.showTransportSheet = value
               }, () => {
@@ -2418,6 +2664,8 @@ export struct TabFiles {
           .height(CloudThemeToken.zero)
           .bindSheet($$this.batchOperationVisible, this.batchOperationSheet(), {
             detents: [SheetSize.FIT_CONTENT],
+            // 宽屏居中弹窗不认 detents，高度单独给成按内容
+            height: SheetSize.FIT_CONTENT,
             title: {
               title: this.batchOperationTitle,
               // 暂停状态由按钮自己说清楚（它会变成"继续"），不必再复述一遍
@@ -2425,7 +2673,8 @@ export struct TabFiles {
             },
             showClose: false,
             enableOutsideInteractive: false,
-            backgroundColor: CloudThemeToken.background,
+            backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.background),
+            systemMaterial: CloudMaterial.sheetMaterial(),
             preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
             width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
             // 批处理只能由任务完成后主动关闭，避免返回、点击蒙层或下拉误关后失去进度入口。
@@ -2435,18 +2684,52 @@ export struct TabFiles {
               this.batchOperationSheetCtrl.onWillAppear()
             },
             onAppear: () => {
-              this.markSheetVisible()
               this.batchOperationSheetCtrl.onAppear()
             },
             onWillDisappear: () => {
               this.batchOperationSheetCtrl.onWillDisappear()
             },
             onDisappear: () => {
-              this.markSheetHidden()
               this.batchOperationSheetCtrl.onDisappear((value: boolean) => {
                 this.batchOperationVisible = value
               }, () => {
                 this.batchOperationVisible = false
+              })
+            }
+          })
+
+        // 保存到相册的进度：走系统半模态才能盖住悬浮 Tab 栏，宽屏也随其他面板变居中弹窗
+        Column()
+          .width(CloudThemeToken.zero)
+          .height(CloudThemeToken.zero)
+          .bindSheet($$this.albumSaveVisible, this.albumSaveSheet(), {
+            detents: [SheetSize.FIT_CONTENT],
+            // 宽屏居中弹窗不认 detents，不给高度就是默认 560vp，内容只有两行会空出一大截
+            height: SheetSize.FIT_CONTENT,
+            title: { title: '正在保存到相册' },
+            showClose: false,
+            enableOutsideInteractive: false,
+            backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.background),
+            systemMaterial: CloudMaterial.sheetMaterial(),
+            preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
+            width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
+            // 保存不可中断，面板只随保存结束收起
+            shouldDismiss: (_sheetDismiss: SheetDismiss) => {
+            },
+            onWillAppear: () => {
+              this.albumSaveSheetCtrl.onWillAppear()
+            },
+            onAppear: () => {
+              this.albumSaveSheetCtrl.onAppear()
+            },
+            onWillDisappear: () => {
+              this.albumSaveSheetCtrl.onWillDisappear()
+            },
+            onDisappear: () => {
+              this.albumSaveSheetCtrl.onDisappear((value: boolean) => {
+                this.albumSaveVisible = value
+              }, () => {
+                this.albumSaveVisible = false
               })
             }
           })
@@ -2459,11 +2742,24 @@ export struct TabFiles {
     .height('100%')
     .mode(NavigationMode.Stack)
     .hideToolBar(true)
-    .hideTitleBar(false)
-    .hideBackButton(true)
+    // 宽屏原地打开搜索页时，标题栏交给搜索页自己的那条
+    .hideTitleBar(this.isInlineSearchVisible())
+    .hideBackButton(this.isRoot)
     .titleMode(HdsNavigationTitleMode.MINI)
     .titleBar({
       content: {
+        // 返回键交给 HDS 原生绘制，与右侧菜单键同吃 systemMaterialEffect 光感，两侧完全一致；
+        // 动作按当前模式分支：多选态退出多选，否则回上级目录
+        backIcon: {
+          icon: this.getTitleBackIcon(),
+          action: () => {
+            if (this.isMultiSelectMode) {
+              this.exitMultiSelectMode()
+            } else {
+              this.getFileList(true, CommonUtil.getDirectoryPath(this.currentPath))
+            }
+          }
+        },
         title: {
           mainTitle: this.isMultiSelectMode ? this.getSelectedCountText() : ' ',
           subTitle: this.isMultiSelectMode ? '选择文件后操作' : ' '
@@ -2492,12 +2788,12 @@ export struct TabFiles {
             },
             backIconStyle: {
               backgroundColor: this.getFileTitleActionBackground(),
-              iconColor: this.getFileTitleActionIconColor()
+              iconColor: CloudThemeToken.textPrimary
             },
             menuStyle: {
               backgroundColor: this.getFileTitleActionBackground(),
-              iconColor: this.getFileTitleActionIconColor(),
-              textColor: this.getFileTitleActionIconColor()
+              iconColor: CloudThemeToken.textPrimary,
+              textColor: CloudThemeToken.textPrimary
             }
           }
         },
@@ -2509,12 +2805,12 @@ export struct TabFiles {
             },
             backIconStyle: {
               backgroundColor: this.getFileTitleActionBackground(),
-              iconColor: this.getFileTitleActionIconColor()
+              iconColor: CloudThemeToken.textPrimary
             },
             menuStyle: {
               backgroundColor: this.getFileTitleActionBackground(),
-              iconColor: this.getFileTitleActionIconColor(),
-              textColor: this.getFileTitleActionIconColor()
+              iconColor: CloudThemeToken.textPrimary,
+              textColor: CloudThemeToken.textPrimary
             }
           }
         },
@@ -2523,6 +2819,11 @@ export struct TabFiles {
           materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE
         }
       },
+      padding: {
+        start: LengthMetrics.vp(this.getFileTitleBarStartPadding()),
+        end: this.titleButtonInsetEnd > 0 ?
+          LengthMetrics.vp(this.titleButtonInsetEnd + CloudThemeToken.spacingCard) : undefined
+      },
       avoidLayoutSafeArea: true,
       enableComponentSafeArea: false
     })
@@ -2530,6 +2831,50 @@ export struct TabFiles {
     .backgroundColor(CloudThemeToken.background)
   }
 
+  // 上传 FAB。内容区不在沉浸光感生效范围（官方：除弹窗/菜单/半模态等，只在 Navigation 标题栏与底部 TabBar 内生效，
+  // 日志 "Material inactive: out of scope"），systemMaterial 挂了也不生效；按官方建议改用通用属性：
+  // 仿底部悬浮页签的磨砂（实测页签在纯色底上填充=页底、只靠 2~3px 白光边与浅投影显形，压在照片上透出模糊后的照片）：
+  // 极淡染色 + 强背景模糊 + 光感细边 + 投影，深浅色走资源色、各设备通用；按压缩放代替材质的交互形变
+  @Builder uploadFab() {
+    Stack() {
+      Stack() {
+        Image($r('app.media.ic_arrowshape_up'))
+          .width(CloudThemeToken.icon3xl)
+          .height(CloudThemeToken.icon3xl)
+          .fillColor(CloudThemeToken.textPrimary)
+          .draggable(false)
+      }
+      .width(CloudThemeToken.iconBox3xl)
+      .height(CloudThemeToken.rowHeight4xl)
+      .borderRadius(CloudThemeToken.actionRadiusForWidth(this.sheetLayoutWidth,
+        CloudThemeToken.controlRadiusRoundXl))
+      .backgroundColor(CloudThemeToken.controlFrost)
+      .backdropBlur(CloudThemeToken.controlFrostBlur)
+      .border({ width: CloudThemeToken.controlRimWidth, color: CloudThemeToken.controlRim })
+      .shadow(ShadowStyle.OUTER_DEFAULT_SM)
+      .scale({ x: this.uploadFabPressed ? CloudThemeToken.fabPressedScale : 1,
+        y: this.uploadFabPressed ? CloudThemeToken.fabPressedScale : 1 })
+      .animation({ duration: CloudThemeToken.fabPressAnimDuration, curve: Curve.Friction })
+      .hoverEffect(HoverEffect.Highlight)
+      .accessibilityText('上传')
+      .onTouch((event: TouchEvent) => {
+        if (event.type === TouchType.Down) {
+          this.uploadFabPressed = true
+        } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+          this.uploadFabPressed = false
+        }
+      })
+      .onClick(() => { this.openSelectFileSheet() })
+    }
+    // 外层管落点与智感握姿换边的横移，内层管按压缩放，两套动画互不覆盖。
+    // 落点固定在右侧（锚点放在按钮右缘外 spacingPage 处再钉到容器右边缘），换到左侧靠 translate 横移
+    .position({ x: '100%', y: '100%' })
+    .markAnchor({
+      x: CloudThemeToken.iconBox3xl + CloudThemeToken.spacingPage,
+      y: CloudThemeToken.rowHeight4xl + this.getFabBottomMargin()
+    })
+    .translate({ x: this.fabOffsetX() })
+  }
   @Builder multiSelectTitle() {
     Row({ space: CloudThemeToken.spacingCard }) {
       Button({ type: ButtonType.Normal }) {
@@ -2593,6 +2938,11 @@ export struct TabFiles {
         this.multiActionButton($r('app.media.ic_move_to'), '移动', () => {
           this.startSelectedCopyMove(FileMenuType.MOVE)
         })
+        if (this.archiveEnabled) {
+          this.multiActionButton($r('app.media.ic_archive'), '压缩', () => {
+            this.openCompressSheet(this.selectedObjects.slice())
+          })
+        }
         this.multiActionButton($r('app.media.ic_arrowshape_down'), '下载', () => {
           this.downloadSelectedObjects()
         })
@@ -2658,6 +3008,7 @@ export struct TabFiles {
           CloudThemeToken.controlRadiusRoundXl))
         .backgroundColor(this.getMultiActionBackground(danger))
         .backgroundBlurStyle(BlurStyle.BACKGROUND_THICK)
+        .hoverEffect(HoverEffect.Highlight)
         .shadow({
           radius: CloudThemeToken.refreshShadowRadius,
           color: danger ? 'rgba(255, 77, 79, 0.10)' : 'rgba(17, 93, 252, 0.10)',
@@ -2700,18 +3051,6 @@ export struct TabFiles {
     if (!this.isMultiSelectMode) {
       Stack() {
         Row({ space: CloudThemeToken.spacingCard }) {
-          if (!this.isRoot) {
-            CloudIconButton({
-              icon: this.getTitleBackIcon(),
-              buttonBackground: CloudThemeToken.surface,
-              iconColor: CloudThemeToken.textPrimary,
-              buttonRadius: CloudThemeToken.actionRadiusForWidth(this.sheetLayoutWidth,
-                CloudThemeToken.controlRadius),
-              onAction: () => {
-                this.getFileList(true, CommonUtil.getDirectoryPath(this.currentPath))
-              }
-            })
-          }
 
           Column({ space: CloudThemeToken.spacingTiny }) {
             Text(this.mainTitle)
@@ -2728,9 +3067,13 @@ export struct TabFiles {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .layoutWeight(1)
+          .height('100%')
           .alignItems(HorizontalAlign.Start)
           .justifyContent(FlexAlign.Center)
-          .hitTestBehavior(HitTestMode.None)
+          // 标题本身无点击行为；2in1 隐藏系统标题栏后作为窗口拖动区（左右内边距已让开返回键与菜单）
+          .onTouch((event: TouchEvent) => {
+            WindowMover.onTouch(event)
+          })
         }
         .layoutWeight(1)
         .width('100%')
@@ -2785,255 +3128,140 @@ export struct TabFiles {
     }
   }
 
-  @Builder fileMoreMenuOverlay() {
-    Stack({ alignContent: Alignment.TopEnd }) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor(CloudThemeToken.transparent)
-        .onClick(() => {
-          this.closeFileMoreMenu()
+  // 「更多」菜单：用系统 Menu（菜单控制在沉浸光感全页面生效范围内，材质随设备档位由系统自适应，与文本预览一致）。
+  // 触发键是 HDS 标题栏的原生菜单键、挂不了 bindMenu，故在其正下方放一个不可见锚点，由 showFileMoreMenu 状态驱动弹出
+  @Builder fileMoreMenuAnchor() {
+    Column() {
+      Row()
+        .width(CloudThemeToken.rowHeight5xl)
+        .height(CloudThemeToken.lineWidth)
+        .bindMenu(this.showFileMoreMenu, this.fileMoreMenu(), {
+          placement: Placement.BottomRight,
+          onDisappear: () => {
+            this.showFileMoreMenu = false
+          }
         })
-
-      Column() {
-        Column() {
-          // 用 checklist 图标而不是 ic_selected：后者是行尾表示"当前选中"的对勾，
-          // 同一个菜单里拿它当"多选"入口，会被读成"多选这项已被选中"
-          this.fileMoreCommonItem($r('app.string.more_multi_select'), $r('app.media.ic_multi_select'), false, () => {
-            this.closeFileMoreMenu()
-            this.onMoreClick(MoreMenuType.MULTI_SELECT)
-          })
-        }
-
-        this.fileMoreGroupDivider()
-
-        Column() {
-          this.fileMoreCommonItem($r('app.string.more_show_icon'), $r('app.media.ic_grid'),
-            this.showType === ShowType.SHOW_ICON, () => {
-              this.closeFileMoreMenu()
-              this.changeShowType(ShowType.SHOW_ICON)
-            })
-          this.fileMoreCommonItem($r('app.string.more_show_list'), $r('app.media.ic_list_bullet_circle'),
-            this.showType === ShowType.SHOW_LIST, () => {
-              this.closeFileMoreMenu()
-              this.changeShowType(ShowType.SHOW_LIST)
-            })
-        }
-
-        this.fileMoreGroupDivider()
-
-        Column() {
-          this.fileMoreSortItem($r('app.string.more_sort_by_name'), SortType.SORT_BY_NAME)
-          this.fileMoreSortItem($r('app.string.more_sort_by_time'), SortType.SORT_BY_TIME)
-          this.fileMoreSortItem($r('app.string.more_sort_by_size'), SortType.SORT_BY_SIZE)
-        }
-
-        this.fileMoreGroupDivider()
-
-        Column() {
-          this.fileMoreCommonItem($r('app.string.more_new_dir'), $r('app.media.ic_folder_badge_plus'), false, () => {
-            this.closeFileMoreMenu()
-            this.onMoreClick(MoreMenuType.NEW_DIR)
-          })
-          this.fileMoreCommonItem($r('app.string.more_new_file'), $r('app.media.ic_doc_badge_plus'), false, () => {
-            this.closeFileMoreMenu()
-            this.onMoreClick(MoreMenuType.NEW_FILE)
-          })
-        }
-
-        this.fileMoreGroupDivider()
-
-        Column() {
-          this.fileMoreCommonItem($r('app.string.more_upload_file'), $r('app.media.ic_arrowshape_up'), false, () => {
-            this.closeFileMoreMenu()
-            this.onMoreClick(MoreMenuType.UPLOAD_FILE)
-          })
-        }
-      }
-      .width(CloudThemeToken.menuWidth)
-      .padding(CloudThemeToken.zero)
-      .borderRadius(CloudThemeToken.controlRadiusXl)
-      .clip(true)
-      .backgroundColor(CloudThemeToken.surface)
-      .shadow({
-        radius: CloudThemeToken.sheetShadowRadius,
-        color: CloudThemeToken.sheetShadow,
-        offsetY: CloudThemeToken.refreshShadowOffsetY
-      })
-      .margin({
-        // 必须落在标题栏下沿之外。HdsNavigation 的毛玻璃画在内容区之上，而这个菜单
-        // 是内容区里的浮层，zIndex 只在内容区内部排序，管不到标题栏那一层。原先往上
-        // 顶了 spacingSm，第一项「多选」的上半截就被糊掉了。
-        top: this.getHdsTitleBarBaseHeight() + CloudThemeToken.spacingCard,
-        right: CloudThemeToken.filesHeaderPadding
-      })
     }
     .width('100%')
     .height('100%')
-    .zIndex(CloudThemeToken.overlayZIndex)
-    .transition(TransitionEffect.OPACITY
-      .combine(TransitionEffect.scale({ x: 0.9, y: 0.9, centerX: '100%', centerY: '0%' }))
-      .animation({ duration: CloudThemeToken.defaultAnimationDuration, curve: Curve.EaseOut }))
-  }
-
-  @Builder fileMoreGroupDivider() {
-    Blank()
-      .width('100%')
-      .height(CloudThemeToken.spacingSm)
-      .backgroundColor(CloudThemeToken.surfaceSubtle)
-  }
-
-  @Builder fileMoreCommonItem(content: ResourceStr, icon: Resource, isSelected: boolean, action: () => void) {
-    Row({ space: CloudThemeToken.spacingSection }) {
-      Image(icon)
-        .width(CloudThemeToken.objectMenuIconSize)
-        .height(CloudThemeToken.objectMenuIconSize)
-        .fillColor(CloudThemeToken.textPrimary)
-        .draggable(false)
-
-      Text(content)
-        .fontSize(CloudThemeToken.objectMenuTextSize)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(CloudThemeToken.textPrimary)
-        .layoutWeight(1)
-        .height(CloudThemeToken.menuItemLabelHeight)
-
-      Image(isSelected ? $r('app.media.ic_selected') : '')
-        .width(CloudThemeToken.objectMenuIconSize)
-        .height(CloudThemeToken.objectMenuIconSize)
-        .fillColor(CloudThemeToken.primary)
-        .draggable(false)
-    }
+    .alignItems(HorizontalAlign.End)
     .padding({
-      left: CloudThemeToken.objectMenuHorizontalPadding,
-      right: CloudThemeToken.objectMenuHorizontalPadding
+      top: this.getHdsTitleBarBaseHeight(),
+      right: CloudThemeToken.filesHeaderPadding + this.titleButtonInsetEnd
     })
-    .width('100%')
-    .height(CloudThemeToken.menuItemHeight)
-    .alignItems(VerticalAlign.Center)
-    .justifyContent(FlexAlign.SpaceBetween)
-    .onClick(action)
+    .hitTestBehavior(HitTestMode.None)
   }
 
-  @Builder fileMoreSortItem(content: ResourceStr, type: SortType) {
-    Row({ space: CloudThemeToken.spacingSection }) {
-      Image($r('app.media.ic_sort_arrow_up'))
-        .width(CloudThemeToken.objectMenuIconSize)
-        .height(CloudThemeToken.objectMenuIconSize)
-        .fillColor(CloudThemeToken.textPrimary)
-        .draggable(false)
-
-      Text(content)
-        .fontSize(CloudThemeToken.objectMenuTextSize)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(CloudThemeToken.textPrimary)
-        .layoutWeight(1)
-        .height(CloudThemeToken.menuItemLabelHeight)
-
-      Row({ space: CloudThemeToken.filesSortIconGroupGap }) {
-        Image(this.sortType === type ? this.isSortTypeReverse(type) ? $r('app.media.ic_sort_arrow_down') :
-        $r('app.media.ic_sort_arrow_up') : '')
-          .width(CloudThemeToken.objectMenuIconSize)
-          .height(CloudThemeToken.objectMenuIconSize)
-          .fillColor(CloudThemeToken.primary)
-          .draggable(false)
-        Image(this.sortType === type ? $r('app.media.ic_selected') : '')
-          .width(CloudThemeToken.objectMenuIconSize)
-          .height(CloudThemeToken.objectMenuIconSize)
-          .fillColor(CloudThemeToken.primary)
-          .draggable(false)
-      }
-      .width(CloudThemeToken.filesSortIconGroupWidthPercent)
-      .justifyContent(FlexAlign.SpaceBetween)
-    }
-    .padding({
-      left: CloudThemeToken.objectMenuHorizontalPadding,
-      right: CloudThemeToken.objectMenuHorizontalPadding
-    })
-    .width('100%')
-    .height(CloudThemeToken.menuItemHeight)
-    .alignItems(VerticalAlign.Center)
-    .justifyContent(FlexAlign.SpaceBetween)
-    .onClick(() => {
-      this.closeFileMoreMenu()
-      if (type === SortType.SORT_BY_NAME) {
-        this.changeSortType(SortType.SORT_BY_NAME, MoreMenuType.SORT_BY_NAME)
-      } else if (type === SortType.SORT_BY_TIME) {
-        this.changeSortType(SortType.SORT_BY_TIME, MoreMenuType.SORT_BY_TIME)
-      } else if (type === SortType.SORT_BY_SIZE) {
-        this.changeSortType(SortType.SORT_BY_SIZE, MoreMenuType.SORT_BY_SIZE)
-      }
-    })
-  }
-
-  @Builder transportSheetTitle(title: ResourceStr) {
-    Row() {
-      Row({ space: CloudThemeToken.topBarActionGap }) {
-        Stack()
-          .width(CloudThemeToken.iconBoxSm)
-          .height(CloudThemeToken.iconBoxSm)
-        if (this.hasCompletedTransfers()) {
-          Stack()
-            .width(CloudThemeToken.iconBoxSm)
-            .height(CloudThemeToken.iconBoxSm)
-        }
-      }
-
-      Text(title)
-        .fontSize(CloudThemeToken.filesTransportTitleSize)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(CloudThemeToken.textPrimary)
-        .layoutWeight(1)
-        .textAlign(TextAlign.Center)
-
-      Row({ space: CloudThemeToken.topBarActionGap }) {
-        if (this.hasCompletedTransfers()) {
-          Button({ type: ButtonType.Normal }) {
-            Image($r('app.media.ic_trash_close'))
-              .width(CloudThemeToken.sheetActionIconSize)
-              .height(CloudThemeToken.sheetActionIconSize)
-              .fillColor(CloudThemeToken.textSecondary)
-              .draggable(false)
-          }
-          .width(CloudThemeToken.iconBoxSm)
-          .height(CloudThemeToken.iconBoxSm)
-          .borderRadius(CloudThemeToken.controlRadius)
-          .backgroundColor(CloudThemeToken.surfaceSubtle)
+  @Builder fileMoreMenu() {
+    Menu() {
+      MenuItemGroup() {
+        // 用 checklist 图标而不是对勾：对勾在本菜单行尾表示"当前选中"，
+        // 拿它当"多选"入口会被读成"多选这项已被选中"
+        MenuItem({ startIcon: $r('app.media.ic_multi_select'), content: $r('app.string.more_multi_select') })
+          .moreMenuItemStyle()
           .onClick(() => {
-            this.clearCompletedTransfers()
+            this.closeFileMoreMenu()
+            this.onMoreClick(MoreMenuType.MULTI_SELECT)
           })
-        }
+      }
+
+      MenuItemGroup() {
+        MenuItem({
+          startIcon: $r('app.media.ic_grid'),
+          content: $r('app.string.more_show_icon'),
+          symbolEndIcon: this.showType === ShowType.SHOW_ICON ? MORE_MENU_CHECK : undefined
+        })
+          .moreMenuItemStyle()
+          .onClick(() => {
+            this.closeFileMoreMenu()
+            this.changeShowType(ShowType.SHOW_ICON)
+          })
+        MenuItem({
+          startIcon: $r('app.media.ic_list_bullet_circle'),
+          content: $r('app.string.more_show_list'),
+          symbolEndIcon: this.showType === ShowType.SHOW_LIST ? MORE_MENU_CHECK : undefined
+        })
+          .moreMenuItemStyle()
+          .onClick(() => {
+            this.closeFileMoreMenu()
+            this.changeShowType(ShowType.SHOW_LIST)
+          })
+      }
+
+      MenuItemGroup() {
+        this.fileMoreSortItem($r('app.string.more_sort_by_name'), SortType.SORT_BY_NAME)
+        this.fileMoreSortItem($r('app.string.more_sort_by_time'), SortType.SORT_BY_TIME)
+        this.fileMoreSortItem($r('app.string.more_sort_by_size'), SortType.SORT_BY_SIZE)
+      }
+
+      MenuItemGroup() {
+        MenuItem({ startIcon: $r('app.media.ic_folder_badge_plus'), content: $r('app.string.more_new_dir') })
+          .moreMenuItemStyle()
+          .onClick(() => {
+            this.closeFileMoreMenu()
+            this.onMoreClick(MoreMenuType.NEW_DIR)
+          })
+        MenuItem({ startIcon: $r('app.media.ic_doc_badge_plus'), content: $r('app.string.more_new_file') })
+          .moreMenuItemStyle()
+          .onClick(() => {
+            this.closeFileMoreMenu()
+            this.onMoreClick(MoreMenuType.NEW_FILE)
+          })
+      }
+
+      MenuItemGroup() {
+        MenuItem({ startIcon: $r('app.media.ic_upload_file'), content: $r('app.string.more_upload_file') })
+          .moreMenuItemStyle()
+          .onClick(() => {
+            this.closeFileMoreMenu()
+            this.onMoreClick(MoreMenuType.UPLOAD_FILE)
+          })
       }
     }
+    .width(CloudThemeToken.menuWidth)
+    .padding(CloudThemeToken.zero)
+    .margin(CloudThemeToken.zero)
+    // 置透明让系统菜单材质透出；分隔线用系统默认的细线（与文本预览菜单一致），实色粗分组带压在磨砂上会断开通透感
+    .backgroundColor(CloudMaterial.materialSurface(CloudThemeToken.surface))
+  }
+
+  // 排序项：选中的那一项行尾用灰色小字标升降序 + 蓝色对勾（系统菜单项行尾只有一个图标位，放不下箭头加对勾）
+  @Builder fileMoreSortItem(content: ResourceStr, type: SortType) {
+    MenuItem({
+      startIcon: $r('app.media.ic_sort_arrow_up'),
+      content: content,
+      labelInfo: this.sortType === type ? (this.isSortTypeReverse(type) ? '降序' : '升序') : undefined,
+      symbolEndIcon: this.sortType === type ? MORE_MENU_CHECK : undefined
+    })
+      .moreMenuItemStyle()
+      .onClick(() => {
+        this.closeFileMoreMenu()
+        if (type === SortType.SORT_BY_NAME) {
+          this.changeSortType(SortType.SORT_BY_NAME, MoreMenuType.SORT_BY_NAME)
+        } else if (type === SortType.SORT_BY_TIME) {
+          this.changeSortType(SortType.SORT_BY_TIME, MoreMenuType.SORT_BY_TIME)
+        } else if (type === SortType.SORT_BY_SIZE) {
+          this.changeSortType(SortType.SORT_BY_SIZE, MoreMenuType.SORT_BY_SIZE)
+        }
+      })
+  }
+
+  // 半模态标题行：下载 / 上传分段替代「传输进度」文字，与系统关闭键同一行，居中在整张半模态正中
+  @Builder transportSheetTitle() {
+    Row() {
+      SegmentButton({ options: this.selectCapsuleOptions, selectedIndexes: $selectedIndexes })
+        .width(CloudThemeToken.transferSegmentWidth)
+        // 窄屏（如 360vp 宽）标题区放不下时缩到可用宽度
+        .flexShrink(1)
+    }
     .width('100%')
+    .padding({ left: CloudThemeToken.sheetTitleCloseInset })
+    .justifyContent(FlexAlign.Center)
     .alignItems(VerticalAlign.Center)
-  }
-
-  private hasCompletedTransfers(): boolean {
-    const ds = this.downloadObjects.getDataList()
-    for (let i = 0; i < ds.length; i++) {
-      if (ds[i].state === FileModelState.COMPLETED) return true
-    }
-    const us = this.uploadObjects.getDataList()
-    for (let i = 0; i < us.length; i++) {
-      if (us[i].state === FileModelState.COMPLETED) return true
-    }
-    return false
-  }
-
-  private clearCompletedTransfers(): void {
-    TransferDatabase.clearCompleted()
-    const completedDownloads = this.downloadObjects.getDataList().filter((o: TransportObject) =>
-      o.state === FileModelState.COMPLETED)
-    completedDownloads.forEach((o: TransportObject) => this.downloadObjects.deleteDataByItem(o))
-    const completedUploads = this.uploadObjects.getDataList().filter((o: TransportObject) =>
-      o.state === FileModelState.COMPLETED)
-    completedUploads.forEach((o: TransportObject) => this.uploadObjects.deleteDataByItem(o))
   }
 
   @Builder transportSheetBuilder() {
     Column() {
-      SegmentButton({ options: this.selectCapsuleOptions, selectedIndexes: $selectedIndexes })
       Column() {
         if (this.selectedIndexes[CloudThemeToken.primarySegmentIndex] == CloudThemeToken.primarySegmentIndex) {
           Downloads({
@@ -3054,7 +3282,7 @@ export struct TabFiles {
       .width('100%')
       .margin({ top: CloudThemeToken.filesTransportContentTopMargin })
       .borderRadius(CloudThemeToken.cardRadius)
-      .backgroundColor(CloudThemeToken.background)
+      .backgroundColor(CloudMaterial.materialSurface(CloudThemeToken.background))
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Center)
       .justifyContent(FlexAlign.Center)
@@ -3067,7 +3295,7 @@ export struct TabFiles {
     })
     .height('100%')
     .width('100%')
-    .backgroundColor(CloudThemeToken.background)
+    .backgroundColor(CloudMaterial.materialSurface(CloudThemeToken.background))
   }
 
   @Builder loadingState() {
@@ -3086,6 +3314,8 @@ export struct TabFiles {
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
     .backgroundColor(CloudThemeToken.background)
+    // 换目录慢时兜底出现、数据到了消失，都淡入淡出，和列表滑入衔接
+    .transition(TransitionEffect.OPACITY.animation({ duration: CloudThemeToken.loadingFadeDuration }))
   }
 
   @Builder hiddenRefreshHint() {
@@ -3121,7 +3351,7 @@ export struct TabFiles {
     .height(CloudThemeToken.iconBoxSm)
     .padding({ left: CloudThemeToken.spacingPanel, right: CloudThemeToken.spacingPage })
     .borderRadius(CloudThemeToken.controlRadiusRoundMd)
-    .backgroundColor(CloudThemeToken.surface)
+    .backgroundColor(CloudMaterial.cardBackground(CloudThemeToken.surface))
     .shadow({
       radius: CloudThemeToken.refreshShadowRadius,
       color: CloudThemeToken.refreshShadow,
@@ -3148,29 +3378,26 @@ export struct TabFiles {
     .justifyContent(FlexAlign.Center)
   }
 
+  // 标题由 bindSheet 的标题栏显示，内容里不再重复一行
   @Builder inputSheetBuilder() {
     Column({ space: CloudThemeToken.spacingSheetTop }) {
-      Row() {
-        Text(this.inputTitle)
-          .fontSize(CloudThemeToken.textSizeTitle)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(CloudThemeToken.textPrimary)
-          .layoutWeight(1)
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
       TextInput({ text: this.inputValue, placeholder: this.inputPlaceholder, controller: this.inputTextController })
         .width('100%')
         .height(CloudThemeToken.rowHeight2xl)
         .fontSize(CloudThemeToken.textSizeLarge)
         .fontColor(CloudThemeToken.textPrimary)
         .placeholderColor(CloudThemeToken.textSecondary)
-        .backgroundColor(CloudThemeToken.surface)
-        .borderRadius(CloudThemeToken.controlRadius)
-        .border({ width: CloudThemeToken.lineWidth, color: CloudThemeToken.line })
+        .backgroundColor(CloudMaterial.fieldBackground())
+        .borderRadius(CloudThemeToken.inputRadius)
+        .border(CloudThemeToken.inputBorder(this.inputSheetFocused))
         .padding({ left: CloudThemeToken.spacingSection, right: CloudThemeToken.spacingSection })
         .id(INPUT_SHEET_TEXT_ID)
+        .onFocus(() => {
+          this.inputSheetFocused = true
+        })
+        .onBlur(() => {
+          this.inputSheetFocused = false
+        })
         .onChange((value: string) => {
           this.inputValue = value
         })
@@ -3218,7 +3445,7 @@ export struct TabFiles {
         : this.bottomRectHeight + CloudThemeToken.hdsTabBarBottomMargin + CloudThemeToken.spacingSheetBottom
     })
     .borderRadius({ topLeft: CloudThemeToken.surfaceRadius, topRight: CloudThemeToken.surfaceRadius })
-    .backgroundColor(CloudThemeToken.background)
+    .backgroundColor(CloudMaterial.materialSurface(CloudThemeToken.background))
     .zIndex(1)
   }
 
@@ -3283,24 +3510,19 @@ export struct TabFiles {
       bottom: this.bottomRectHeight + CloudThemeToken.hdsTabBarBottomMargin + CloudThemeToken.spacingSheetBottom
     })
     .borderRadius({ topLeft: CloudThemeToken.surfaceRadius, topRight: CloudThemeToken.surfaceRadius })
-    .backgroundColor(CloudThemeToken.background)
+    .backgroundColor(CloudMaterial.materialSurface(CloudThemeToken.background))
     .zIndex(1)
   }
 
   @Builder shareTargetSummary() {
     Row({ space: CloudThemeToken.detailSheetSummaryGap }) {
-      Stack() {
-        Image(this.shareTarget?.type === Constant.OBJECT_DIR_TYPE ? $r('app.media.folder_fill') :
-        CommonUtil.getFileIconInfo(this.shareTarget?.name ?? '').icon)
-          .width(CloudThemeToken.detailSheetIconSize)
-          .height(CloudThemeToken.detailSheetIconSize)
-          .objectFit(ImageFit.Contain)
-          .draggable(false)
-      }
-      .width(CloudThemeToken.detailSheetIconBoxSize)
-      .height(CloudThemeToken.detailSheetIconBoxSize)
-      .borderRadius(CloudThemeToken.cardRadius)
-      .backgroundColor(CloudThemeToken.primarySoft)
+      // 当前文件图标主题的图标自带底（色块 / 页面），不再外套方框
+      Image(this.shareTarget?.type === Constant.OBJECT_DIR_TYPE ? FileIcons.folderIcon(this.fileIconTheme) :
+        FileIcons.fileIcon(this.fileIconTheme, this.shareTarget?.name ?? ''))
+        .width(CloudThemeToken.detailSheetIconBoxSize)
+        .height(CloudThemeToken.detailSheetIconBoxSize)
+        .objectFit(ImageFit.Contain)
+        .draggable(false)
 
       Column({ space: CloudThemeToken.detailSheetTextGap }) {
         Text(this.shareTarget?.name ?? '')
@@ -3323,7 +3545,7 @@ export struct TabFiles {
     .width('100%')
     .padding(CloudThemeToken.detailSheetSummaryPadding)
     .borderRadius(CloudThemeToken.cardRadius)
-    .backgroundColor(CloudThemeToken.surface)
+    .backgroundColor(CloudMaterial.cardBackground(CloudThemeToken.surface))
   }
 
   @Builder shareLinkCard() {
@@ -3347,7 +3569,7 @@ export struct TabFiles {
     .width('100%')
     .padding(CloudThemeToken.spacingSection)
     .borderRadius(CloudThemeToken.cardRadius)
-    .backgroundColor(CloudThemeToken.surface)
+    .backgroundColor(CloudMaterial.cardBackground(CloudThemeToken.surface))
   }
 
   @Builder shareDetailCard() {
@@ -3365,7 +3587,7 @@ export struct TabFiles {
     .width('100%')
     .padding(CloudThemeToken.spacingSection)
     .borderRadius(CloudThemeToken.cardRadius)
-    .backgroundColor(CloudThemeToken.surface)
+    .backgroundColor(CloudMaterial.cardBackground(CloudThemeToken.surface))
   }
 
   @Builder shareDetailRow(label: string, value: string) {
@@ -3409,11 +3631,17 @@ export struct TabFiles {
         .fontSize(CloudThemeToken.textSizeLarge)
         .fontColor(CloudThemeToken.textPrimary)
         .placeholderColor(CloudThemeToken.textSecondary)
-        .backgroundColor(CloudThemeToken.surface)
-        .borderRadius(CloudThemeToken.controlRadius)
-        .border({ width: CloudThemeToken.lineWidth, color: CloudThemeToken.line })
+        .backgroundColor(CloudMaterial.fieldBackground())
+        .borderRadius(CloudThemeToken.inputRadius)
+        .border(CloudThemeToken.inputBorder(this.sharePasswordFocused))
         .padding({ left: CloudThemeToken.spacingSection, right: CloudThemeToken.spacingSection })
         .type(InputType.Password)
+        .onFocus(() => {
+          this.sharePasswordFocused = true
+        })
+        .onBlur(() => {
+          this.sharePasswordFocused = false
+        })
         .onChange((value: string) => {
           this.sharePassword = value
         })
@@ -3617,21 +3845,20 @@ export struct TabFiles {
     })
     .bindSheet($$this.showPathSelect, this.selectPathSheet(), {
       showClose: false,
-      backgroundColor: CloudThemeToken.background,
+      backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.background),
+      systemMaterial: CloudMaterial.sheetMaterial(),
       preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
       width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
       onWillAppear: () => {
         this.pathSelectSheetCtrl.onWillAppear()
       },
       onAppear: () => {
-        this.markSheetVisible()
         this.pathSelectSheetCtrl.onAppear()
       },
       onWillDisappear: () => {
         this.pathSelectSheetCtrl.onWillDisappear()
       },
       onDisappear: () => {
-        this.markSheetHidden()
         this.pathSelectSheetCtrl.onDisappear((value: boolean) => {
           this.showPathSelect = value
         }, () => {
@@ -3703,61 +3930,7 @@ export struct TabFiles {
     }
     .width('100%')
     .borderRadius({ topLeft: CloudThemeToken.surfaceRadius, topRight: CloudThemeToken.surfaceRadius })
-    .backgroundColor(CloudThemeToken.background)
-  }
-
-  @Builder selectFileOverlay() {
-    Stack({ alignContent: Alignment.Bottom }) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor(CloudThemeToken.overlayScrim)
-        .zIndex(0)
-        .onClick(() => {
-          this.closeFileSheet()
-        })
-
-      this.selectFileSheetBuilder()
-    }
-    .width('100%')
-    .height('100%')
-    .zIndex(CloudThemeToken.overlayZIndex)
-  }
-
-  @Builder inputSheetOverlay() {
-    Stack({ alignContent: Alignment.Bottom }) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor(CloudThemeToken.overlayScrim)
-        .zIndex(0)
-        .onClick(() => {
-          this.closeInputSheet()
-        })
-
-      this.inputSheetBuilder()
-    }
-    .width('100%')
-    .height('100%')
-    .zIndex(CloudThemeToken.overlayZIndex)
-  }
-
-  @Builder shareSheetOverlay() {
-    Stack({ alignContent: Alignment.Bottom }) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor(CloudThemeToken.overlayScrim)
-        .zIndex(0)
-        .onClick(() => {
-          this.closeShareSheet()
-        })
-
-      this.shareSheetBuilder()
-    }
-    .width('100%')
-    .height('100%')
-    .zIndex(CloudThemeToken.overlayZIndex)
+    .backgroundColor(CloudMaterial.materialSurface(CloudThemeToken.background))
   }
 
   @Builder selectFileSheetBuilder() {
@@ -3861,7 +4034,121 @@ export struct TabFiles {
       case FileMenuType.DELETE:
         this.itemDelete(index, item)
         break
+      case FileMenuType.COMPRESS:
+        this.openCompressSheet([item])
+        break
+      case FileMenuType.EXTRACT:
+        this.openExtractSheet(item)
+        break
     }
+  }
+
+  private openCompressSheet(items: ObjectInfo[]): void {
+    if (items.length === 0) {
+      return
+    }
+    this.archiveSources = items
+    this.archiveMode = ArchiveSheetMode.COMPRESS
+    const names: ArchiveSourceName[] = items.map((o: ObjectInfo) => {
+      const n: ArchiveSourceName = { name: o.name, isDir: o.type === Constant.OBJECT_DIR_TYPE }
+      return n
+    })
+    this.archiveDefaultName = ArchiveRules.defaultArchiveName(names, this.currentPath)
+    this.archiveSheetCtrl.requestOpen(() => this.showArchiveSheet, (v: boolean) => this.showArchiveSheet = v)
+  }
+
+  private openExtractSheet(item: ObjectInfo): void {
+    this.archiveTarget = item
+    this.archiveTargetName = item.name
+    this.archiveMode = ArchiveSheetMode.EXTRACT
+    this.archiveSheetCtrl.requestOpen(() => this.showArchiveSheet, (v: boolean) => this.showArchiveSheet = v)
+  }
+
+  private closeArchiveSheet(): void {
+    this.archiveSheetCtrl.requestClose((v: boolean) => this.showArchiveSheet = v)
+  }
+
+  private submitCompress(input: ArchiveCompressInput): void {
+    const items = this.archiveSources.slice()
+    this.closeArchiveSheet()
+    const ids = items.map((o: ObjectInfo) => o.id)
+    const isDirs = items.map((o: ObjectInfo) => o.type === Constant.OBJECT_DIR_TYPE)
+    const submittedAt = Date.now()
+    const scope = this.loadedAccountScope
+    // 面板已经关了，服务器慢的时候也要马上看得到「正在提交」
+    const token = ArchiveTaskTracker.beginSubmit('compress', input.name)
+    CloudApi.createArchive(ids, isDirs, input.dstFolder, input.name, {
+      onSuccess: (taskId: string) => {
+        if (this.isMultiSelectMode) {
+          this.exitMultiSelectMode()
+        }
+        this.onArchiveSubmitted('compress', input.name, input.dstFolder, taskId, submittedAt, scope, token)
+      },
+      onFailure: (msg: string) => {
+        ArchiveTaskTracker.endSubmit(token)
+        this.onArchiveFailed(msg)
+      }
+    })
+  }
+
+  private submitExtract(input: ArchiveExtractInput): void {
+    const target = this.archiveTarget
+    this.closeArchiveSheet()
+    if (!target) {
+      return
+    }
+    const submittedAt = Date.now()
+    const scope = this.loadedAccountScope
+    const token = ArchiveTaskTracker.beginSubmit('extract', target.name)
+    CloudApi.extractArchive(ArchiveRules.joinPath(target.path, target.name), input.dstFolder, input.encoding,
+      input.password, {
+        onSuccess: (taskId: string) => {
+          this.onArchiveSubmitted('extract', target.name, input.dstFolder, taskId, submittedAt, scope, token)
+        },
+        onFailure: (msg: string) => {
+          ArchiveTaskTracker.endSubmit(token)
+          this.onArchiveFailed(msg)
+        }
+      })
+  }
+
+  private onArchiveSubmitted(kind: string, label: string, dstFolder: string, taskId: string, submittedAt: number,
+    scope: string, token: number): void {
+    AppLogger.info(TAG, `archive submitted kind=${kind} task=${taskId} dst=${dstFolder} at=${submittedAt} ` +
+      `took=${Date.now() - submittedAt}ms`)
+    ArchiveTaskTracker.submit({
+      kind: kind, label: label, dstFolder: dstFolder, taskId: taskId, submittedAt: submittedAt, scope: scope
+    }, token)
+  }
+
+  /** 压缩 / 解压完成：当前目录受影响就静默刷新（不清空列表、不弹「刷新成功」） */
+  private onArchiveRefresh(): void {
+    const current = this.currentPath.length > 0 ? this.currentPath : '/'
+    if (ArchiveRules.shouldRefreshFolder(this.archiveRefreshKind, this.archiveRefreshPath, current)) {
+      this.getFileList(true, current)
+    }
+  }
+
+  private onArchiveFailed(msg: string): void {
+    AppLogger.warn(TAG, 'archive submit failed: ' + msg)
+    if (ArchiveRules.isNotAllowed(msg)) {
+      ArchiveCapability.markUnsupported()
+    }
+    showToastTips(ArchiveRules.errorText(msg), ToastType.Error)
+  }
+
+  @Builder archiveSheetBuilder() {
+    ArchiveSheet({
+      mode: this.archiveMode,
+      archiveName: this.archiveTargetName,
+      selectedCount: this.archiveSources.length,
+      defaultName: this.archiveDefaultName,
+      initialFolder: this.currentPath,
+      isV4: CloudApi.isV4(),
+      focusTick: this.archiveFocusTick,
+      onCompress: (input: ArchiveCompressInput) => this.submitCompress(input),
+      onExtract: (input: ArchiveExtractInput) => this.submitExtract(input)
+    })
   }
 
   onMoreClick(type: MoreMenuType, isReserve?: boolean) {
@@ -4130,6 +4417,7 @@ export struct TabFiles {
    * 分两种形态：能解除的给「解除并重试」，不能解除的只告知——后者是锁不属于当前
    * 账号，客户端做什么都没用，只能让用户去发起任务的设备上处理。
    */
+  @SuppressWarnings({ rules: [SuppressWarningsType.COMPATIBILITY] })
   private openOccupiedDialog(): void {
     if (this.occupiedDialogId >= 0) {
       return
@@ -4142,6 +4430,8 @@ export struct TabFiles {
       autoCancel: false,
       maskColor: 'rgba(0, 0, 0, 0.55)',
       backgroundColor: Color.Transparent,
+      // 26+ 由系统弹窗材质托底，内容根容器按档位让位
+      systemMaterial: CloudMaterial.dialogMaterial(),
       cornerRadius: CloudThemeToken.controlRadiusXl,
       width: this.fileConflictDialogWidth()
     })
@@ -4159,7 +4449,12 @@ export struct TabFiles {
       return
     }
     this.occupiedDialogId = -1
-    this.getUIContext().getPromptAction().closeCustomDialog(dialogId)
+    // 同 closeFileConflictDialog：弹窗可能已被系统关掉，同步抛错要接住
+    try {
+      this.getUIContext().getPromptAction().closeCustomDialog(dialogId)
+    } catch (err) {
+      AppLogger.warn(TAG, `close occupied dialog failed: ${(err as BusinessError).code ?? err}`)
+    }
   }
 
   private async relieveLocksAndRetry(summary: UploadSessionSummary, filePaths: string[],
@@ -4234,6 +4529,7 @@ export struct TabFiles {
     if (CloudRouter.currentOverlay() === Constant.FILE_SEARCH_PAGE) {
       CloudRouter.pop()
     }
+    this.closeInlineSearch()
     this.getFileList(true, path)
   }
 
@@ -4379,10 +4675,6 @@ export struct TabFiles {
 
   private closeInputSheet(): void {
     this.showInputSheet = false
-  }
-
-  private closeShareSheet(): void {
-    this.showShareSheet = false
   }
 
   private closeDetailSheet(): void {
@@ -5208,60 +5500,40 @@ export struct TabFiles {
     requestDownload.downloadFileBackground(fileModel, context, begins)
   }
 
-  @Builder albumSavingOverlay() {
-    Column() {
-      Blank()
-      Column({ space: CloudThemeToken.spacingSection }) {
-        Row()
-          .width(CloudThemeToken.iconBoxXs)
-          .height(CloudThemeToken.strongLineWidth)
-          .borderRadius(CloudThemeToken.controlRadiusRoundLg)
-          .backgroundColor(CloudThemeToken.line)
-        Row({ space: CloudThemeToken.spacingCard }) {
-          LoadingProgress()
-            .width(CloudThemeToken.iconBoxMd)
-            .height(CloudThemeToken.iconBoxMd)
-            .color(CloudThemeToken.primary)
-          Column({ space: CloudThemeToken.spacingXs }) {
-            Text('正在保存图片')
-              .fontSize(CloudThemeToken.textSizeTitle)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(CloudThemeToken.textPrimary)
-            Text(this.albumSaveText)
-              .fontSize(CloudThemeToken.textSizeBody)
-              .fontColor(CloudThemeToken.textSecondary)
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
+  @Builder albumSaveSheet() {
+    Column({ space: CloudThemeToken.spacingCard }) {
+      Row({ space: CloudThemeToken.spacingMd }) {
+        Text(`${this.albumSaveDone}`)
+          .fontSize(CloudThemeToken.textSizeMetric)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(CloudThemeToken.textPrimary)
+        Text(`/ ${this.albumSaveTotal}`)
+          .fontSize(CloudThemeToken.textSizeLargePlus)
+          .fontColor(CloudThemeToken.textSecondary)
       }
       .width('100%')
-      .constraintSize({ maxWidth: 560 })
-      .padding({
-        left: CloudThemeToken.spacingPage,
-        right: CloudThemeToken.spacingPage,
-        top: CloudThemeToken.spacingSm,
-        bottom: this.bottomRectHeight + CloudThemeToken.spacingPage
+      .alignItems(VerticalAlign.Bottom)
+
+      Progress({
+        value: this.albumSaveDone,
+        total: Math.max(this.albumSaveTotal, 1),
+        type: ProgressType.Capsule
       })
-      .borderRadius({
-        topLeft: CloudThemeToken.controlRadiusXl,
-        topRight: CloudThemeToken.controlRadiusXl
-      })
-      .backgroundColor(CloudThemeToken.surface)
-      .shadow({
-        radius: CloudThemeToken.spacingSection,
-        color: 'rgba(0,0,0,0.22)',
-        offsetX: 0,
-        offsetY: -CloudThemeToken.spacingXs
-      })
+        .width('100%')
+        .height(CloudThemeToken.spacingSm)
+        .color(CloudThemeToken.primary)
+        .backgroundColor(CloudThemeToken.surfaceSubtle)
+        // 胶囊 Progress 自带悬停/聚焦交互态，纯展示条要关掉，否则 2in1 鼠标划过会晃
+        .focusable(false)
+        .hitTestBehavior(HitTestMode.None)
     }
     .width('100%')
-    .height('100%')
-    .alignItems(HorizontalAlign.Center)
-    .backgroundColor('rgba(0,0,0,0.24)')
-    .hitTestBehavior(HitTestMode.Block)
+    .padding({
+      left: CloudThemeToken.spacingPage,
+      right: CloudThemeToken.spacingPage,
+      top: CloudThemeToken.spacingCard,
+      bottom: this.bottomRectHeight + CloudThemeToken.spacingSheetBottom
+    })
   }
 
   @Builder batchOperationSheet() {
@@ -5390,7 +5662,7 @@ export struct TabFiles {
       }
       .width('100%')
       .borderRadius(CloudThemeToken.controlRadiusMd)
-      .backgroundColor(CloudThemeToken.surfaceSubtle)
+      .backgroundColor(CloudMaterial.cardBackground(CloudThemeToken.surfaceSubtle))
       .clip(true)
 
       if (this.occupiedRelieve) {
@@ -5440,7 +5712,7 @@ export struct TabFiles {
     .width('100%')
     .padding(CloudThemeToken.spacingSheetHorizontal)
     .borderRadius(CloudThemeToken.controlRadiusXl)
-    .backgroundColor(CloudThemeToken.surface)
+    .backgroundColor(CloudMaterial.cardBackground(CloudThemeToken.surface))
   }
 
   @Builder occupiedRow(icon: Resource, label: string, hint: string, count: number) {
@@ -5537,7 +5809,7 @@ export struct TabFiles {
       .width('100%')
       .padding(CloudThemeToken.spacingCard)
       .borderRadius(CloudThemeToken.controlRadiusMd)
-      .backgroundColor(CloudThemeToken.surfaceSubtle)
+      .backgroundColor(CloudMaterial.cardBackground(CloudThemeToken.surfaceSubtle))
       .alignItems(VerticalAlign.Center)
 
       // "全部"是这个决策的作用范围，不是另外两个选项
@@ -5591,7 +5863,7 @@ export struct TabFiles {
     .width('100%')
     .padding(CloudThemeToken.spacingSheetHorizontal)
     .borderRadius(CloudThemeToken.controlRadiusXl)
-    .backgroundColor(CloudThemeToken.surface)
+    .backgroundColor(CloudMaterial.cardBackground(CloudThemeToken.surface))
   }
 
   /** 图标位上的类型角标：文件夹给"目录"，文件给扩展名 */
@@ -5619,16 +5891,78 @@ export struct TabFiles {
     return `${CommonUtil.formatBytes(request.size)} · ${action} ${request.destination}`
   }
 
+  /** 与批量操作面板同一套节奏：BATCH_SHEET_SHOW_DELAY_MS 内存完的不弹面板，只给结果 toast */
+  private showAlbumSaveSheetLater(): void {
+    if (this.albumSaveShowTimer >= 0) {
+      clearTimeout(this.albumSaveShowTimer)
+    }
+    this.albumSaveShownAt = 0
+    this.albumSaveShowTimer = setTimeout(() => {
+      this.albumSaveShowTimer = -1
+      if (!this.albumSaveRunning || this.albumSaveDone >= this.albumSaveTotal) {
+        return
+      }
+      this.albumSaveShownAt = Date.now()
+      this.albumSaveSheetCtrl.requestOpen(
+        () => this.albumSaveVisible,
+        (value: boolean) => {
+          this.albumSaveVisible = value
+        })
+    }, BATCH_SHEET_SHOW_DELAY_MS)
+  }
+
+  /** 收起保存面板并兑现最短驻留；下载完和保存结束各会调一次，等驻留期间的重复调用直接忽略 */
+  private hideAlbumSaveSheet(): void {
+    if (this.albumSaveShowTimer >= 0) {
+      clearTimeout(this.albumSaveShowTimer)
+      this.albumSaveShowTimer = -1
+    }
+    if (this.albumSaveCloseTimer >= 0) {
+      return
+    }
+    const setVisible: (value: boolean) => void = (value: boolean) => {
+      this.albumSaveVisible = value
+    }
+    const shownAt = this.albumSaveShownAt
+    this.albumSaveShownAt = 0
+    const remain = shownAt > 0 ? BATCH_SHEET_MIN_VISIBLE_MS - (Date.now() - shownAt) : 0
+    if (remain <= 0) {
+      this.albumSaveSheetCtrl.requestClose(setVisible)
+      return
+    }
+    this.albumSaveCloseTimer = setTimeout(() => {
+      this.albumSaveCloseTimer = -1
+      this.albumSaveSheetCtrl.requestClose(setVisible)
+    }, remain)
+  }
+
   private async saveImagesFlow(context: common.UIAbilityContext, images: ObjectInfo[]): Promise<void> {
     if (images.length === 0) {
       return
     }
-    this.albumSaving = true
-    this.albumSaveText = `正在保存到相册 0/${images.length}`
-    const result: SaveAlbumResult = await saveImagesToAlbum(images, context, (done: number, total: number) => {
-      this.albumSaveText = `正在保存到相册 ${done}/${total}`
-    })
-    this.albumSaving = false
+    // 面板延迟才出现，这段时间里还能再点一次保存
+    if (this.albumSaveRunning) {
+      showToast('正在保存图片，请稍候')
+      return
+    }
+    this.albumSaveRunning = true
+    this.albumSaveDone = 0
+    this.albumSaveTotal = images.length
+    this.showAlbumSaveSheetLater()
+    let result: SaveAlbumResult
+    try {
+      result = await saveImagesToAlbum(images, context, (done: number, total: number) => {
+        this.albumSaveDone = done
+        this.albumSaveTotal = total
+        // 图都下完了：没相册权限时接下来要弹系统保存确认框，先让位，免得两层弹窗叠在一起
+        if (done >= total) {
+          this.hideAlbumSaveSheet()
+        }
+      })
+    } finally {
+      this.albumSaveRunning = false
+      this.hideAlbumSaveSheet()
+    }
     if (result.canceled) {
       showToast('已取消保存')
     } else if (result.failed === 0) {

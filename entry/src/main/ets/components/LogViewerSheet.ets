@@ -4,6 +4,7 @@ import { picker } from '@kit.CoreFileKit';
 import fs from '@ohos.file.fs';
 import Constant from '../model/Constant';
 import { CloudThemeToken } from '../model/CloudTheme';
+import { CloudMaterial } from '../model/CloudMaterial';
 import AppLogger from '../utils/AppLogger';
 import { showToast } from '../utils/ToastUtil';
 
@@ -45,7 +46,7 @@ export struct LogViewerSheet {
     })
     .constraintSize({ minHeight: CloudThemeToken.detailSheetMinHeight })
     .borderRadius({ topLeft: CloudThemeToken.surfaceRadius, topRight: CloudThemeToken.surfaceRadius })
-    .backgroundColor(CloudThemeToken.background)
+    .backgroundColor(CloudMaterial.materialSurface(CloudThemeToken.background))
   }
 
   @Builder actionRow() {
@@ -81,7 +82,7 @@ export struct LogViewerSheet {
     .justifyContent(FlexAlign.Center)
     .alignItems(VerticalAlign.Center)
     .borderRadius(CloudThemeToken.controlRadiusLg)
-    .backgroundColor(CloudThemeToken.surface)
+    .backgroundColor(CloudMaterial.cardBackground(CloudThemeToken.surface))
     .border({ width: CloudThemeToken.lineWidth, color: CloudThemeToken.line })
     .opacity(disabled ? CloudThemeToken.disabledOpacity : CloudThemeToken.fullOpacity)
     .onClick(() => {
@@ -126,7 +127,7 @@ export struct LogViewerSheet {
     .width('100%')
     .height(CloudThemeToken.logViewerBodyHeight)
     .borderRadius(CloudThemeToken.cardRadius)
-    .backgroundColor(CloudThemeToken.surface)
+    .backgroundColor(CloudMaterial.cardBackground(CloudThemeToken.surface))
     .border({ width: CloudThemeToken.lineWidth, color: CloudThemeToken.line })
   }
 

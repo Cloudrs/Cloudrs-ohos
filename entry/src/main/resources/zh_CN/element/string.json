@@ -142,7 +142,7 @@
     },
     {
       "name": "save_to_gallery",
-      "value": "保存到相册"
+      "value": "保存"
     },
     {
       "name": "image_video_write_permission",
@@ -287,10 +287,6 @@
     {
       "name": "task_upload",
       "value": "文件上传"
-    },
-    {
-      "name": "transport_title",
-      "value": "传输进度"
     },
     {
       "name": "user_id",

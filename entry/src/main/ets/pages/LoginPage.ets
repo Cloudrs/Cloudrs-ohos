@@ -1,4 +1,4 @@
-import { LengthMetrics, window } from '@kit.ArkUI'
+import { FrameCallback, KeyboardAvoidMode, LengthMetrics, window } from '@kit.ArkUI'
 import { DbUserInfo, SiteConfig, UserInfo, TwoFactorCallback } from '../model/net/ApiTypes';
 import { showToastTips, ToastType } from '../utils/ToastUtil';
 import Constant from '../model/Constant';
@@ -8,6 +8,7 @@ import { LoginParam } from '../model/net/LoginParam';
 import { CloudApi } from '../model/net/CloudApi';
 import { image } from '@kit.ImageKit';
 import { CloudThemeToken } from '../model/CloudTheme';
+import { CloudMaterial } from '../model/CloudMaterial';
 import { CloudRouter } from '../utils/CloudRouter';
 import { ActiveAccount } from '../utils/ActiveAccount';
 import { AvatarUtil } from '../utils/AvatarUtil';
@@ -15,9 +16,71 @@ import { UserSwitchSheet } from '../components/UserSwitchSheet';
 import scanBarcode from '@hms.core.scan.scanBarcode';
 import { LoginWithHuaweiIDButton, loginComponentManager } from '@kit.AccountKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { CloudIconButton } from '../components/CloudIconButton';
+import { DividerShowType, HdsNavigation, HdsNavigationTitleMode, hdsMaterial } from '@kit.UIDesignKit';
+import { OtpInput } from '../components/OtpInput';
 import AppLogger from '../utils/AppLogger';
+import { WindowMover } from '../utils/WindowMover';
 import { common } from '@kit.AbilityKit';
+import { KeyCode, inputDevice } from '@kit.InputKit';
+import { LoginHistoryStore } from '../model/LoginHistoryStore';
+import { PrivacyConsentStore } from '../model/PrivacyConsentStore';
+import { LoginHistoryEntry, LoginHistoryRules } from '../utils/LoginHistoryRules';
+import { LoginSuggestItem, LoginSuggestPanel } from '../components/LoginSuggestPanel';
+
+// 历史候选挂在哪个输入框上
+const SUGGEST_NONE: string = ''
+const SUGGEST_SITE: string = 'site'
+const SUGGEST_USER: string = 'user'
+const SUGGEST_NO_ACTIVE: number = -1
+// 系统意外关掉候选气泡后最多自动重开几次（每次获焦 / 输入重新计数），防止反复开关
+const SUGGEST_REOPEN_LIMIT: number = 2
+const SUGGEST_STEP: number = 1
+const SINGLE_ACCOUNT: number = 1
+const DOUBLE: number = 2
+
+/** 输入框在页面中的位置（vp）；候选浮层按它与根 Stack 的差值定位到输入框下沿 */
+class SuggestAnchor {
+  x: number = 0
+  y: number = 0
+  width: number = 0
+  height: number = 0
+}
+
+/** 接着的是不是实体字母键盘：hdc 注入、模拟器转发等虚拟设备不算 */
+function isPhysicalKeyboard(deviceId: number): boolean {
+  try {
+    if (inputDevice.getKeyboardTypeSync(deviceId) !== inputDevice.KeyboardType.ALPHABETIC_KEYBOARD) {
+      return false
+    }
+    return inputDevice.getDeviceInfoSync(deviceId).isVirtual !== true
+  } catch (err) {
+    AppLogger.warn('LoginPage', `query input device ${deviceId} failed: ${(err as Error)?.message ?? err}`)
+    return false
+  }
+}
+
+/** 在下一帧渲染时执行一次 */
+class NextFrameCallback extends FrameCallback {
+  private readonly action: () => void
+
+  constructor(action: () => void) {
+    super()
+    this.action = action
+  }
+
+  onFrame(_frameTimeInNano: number): void {
+    this.action()
+  }
+}
+
+function anchorOf(area: Area): SuggestAnchor {
+  const anchor = new SuggestAnchor()
+  anchor.x = Number(area.globalPosition.x ?? 0)
+  anchor.y = Number(area.globalPosition.y ?? 0)
+  anchor.width = Number(area.width)
+  anchor.height = Number(area.height)
+  return anchor
+}
 
 @Extend(Row)
 function rowCommonStyle() {
@@ -26,14 +89,6 @@ function rowCommonStyle() {
   .width('100%')
   .height(CloudThemeToken.inputHeight)
   .alignItems(VerticalAlign.Center)
-}
-
-function buildOtpIndexes(): number[] {
-  const indexes: number[] = []
-  for (let index = 0; index < CloudThemeToken.loginOtpLength; index++) {
-    indexes.push(index)
-  }
-  return indexes
 }
 
 /** Account Kit 登录按钮的错误码，取自华为账号登录接入指南 */
@@ -139,17 +194,27 @@ export struct LoginPage {
   routeParam?: LoginParam
   showCloudRestoreEntry: boolean = true
   @StorageProp(Constant.CLOUD_COOKIE) cookie: string = '';
+  // 2in1 隐藏系统标题栏后 >0；此时登录页顶部需要自备窗口拖动区
+  @StorageProp(Constant.TITLE_BUTTON_INSET_END) titleButtonInsetEnd: number = 0
   @StorageProp(Constant.CLOUD_COOKIE_EXPIRES) cookieExpires: string = '';
   @StorageProp(Constant.WINDOW_WIDTH_VP) sheetLayoutWidth: number = 0;
   @StorageProp(Constant.NAV_BOTTOM_RECT_HEIGHT) bottomRectHeight: number = 0;
   @State protocolIndex: number = Constant.PROTOCOL_HTTPS_INDEX
   @State protocol: string = Constant.PROTOCOL_HTTPS_SCHEME
-  @State scrollHeight: number = 0;
   @State keyHeight: number = 0;
+  // 键盘弹出时底部显隐用的测量值（vp）：未弹键盘时的页面总高、主内容去掉 logo 的高度、两块底部内容的高度
+  @State private loginBodyHeight: number = 0
+  @State private contentNoLogoHeight: number = 0
+  @State private footerIconsHeight: number = 0
+  @State private privacyHeight: number = 0
+  private loginContentHeight: number = 0
+  private loginLogoHeight: number = 0
   @State websiteInvalid: boolean = false;
   @State loginInvalid: boolean = false;
   @State needs2FA: boolean = false;
   @State privacyAccepted: boolean = false;
+  // 进页面时已同意过当前版本的隐私政策：底部不再要求勾选，只提示已同意（本次会话内不随勾选变化，免得版式跳动）
+  @State private privacyRemembered: boolean = false
   @State loginTitle: string|Resource = $r('app.string.website_title');
   @State websiteLogo: Resource|PixelMap = $r('app.media.cloudrs')
   @State showUserSwitchSheet: boolean = false
@@ -160,13 +225,35 @@ export struct LoginPage {
   @State private username: string = ''
   @State private password: string = ''
   @State private otpCode: string = ''
+  // 网址 / 用户名历史候选：挂在哪个获焦输入框上、是否被收起（Esc、点空白、收键盘、刚选中）、外接键盘选中的行
+  @State private history: LoginHistoryEntry[] = []
+  @State private suggestField: string = SUGGEST_NONE
+  @State private suggestDismissed: boolean = false
+  @State private suggestActive: number = SUGGEST_NO_ACTIVE
+  // 布局还在变时先不弹候选，三种情况各一个开关（全部为 false 才弹），原因见 beginKeyboardResize：
+  // 软键盘缩放动画进行中（animateTo 的 onFinish 解除）/ 刚获焦、等软键盘回调 / 系统意外关掉后等一帧重开
+  @State private suggestKeyboardResizing: boolean = false
+  @State private suggestAwaitingKeyboard: boolean = false
+  @State private suggestReopening: boolean = false
+  private suggestResizeSeq: number = 0
+  private suggestKeyboardWaitTimer: number = -1
+  private suggestReopenBudget: number = SUGGEST_REOPEN_LIMIT
+  // 接着实体键盘时系统不弹软键盘，获焦后候选不必等软键盘回调；插拔时刷新
+  private physicalKeyboardAttached: boolean = false
+  private inputDeviceListener?: (info: inputDevice.DeviceListener) => void
+  @State private siteAnchor: SuggestAnchor = new SuggestAnchor()
+  @State private userAnchor: SuggestAnchor = new SuggestAnchor()
+  @State private bodyAnchor: SuggestAnchor = new SuggestAnchor()
+  // 用户名候选配头像和昵称用；用户名框每次获焦时重读，底部「已保存账号」里删了账号也能跟上
+  private savedAccounts: DbUserInfo[] = []
   scroller: Scroller = new Scroller();
   private nextPage: string|null = Constant.HOME_PAGE
-  private readonly otpIndexes: number[] = buildOtpIndexes()
   private readonly otpInputId: string = 'loginOtpInput'
   private readonly usernameInputId: string = 'loginUsernameInput'
   private readonly passwordInputId: string = 'loginPasswordInput'
   private scanShouldAutoLogin: boolean = false
+  private keyboardWindow?: window.Window
+  private avoidAreaListener?: (data: window.AvoidAreaOptions) => void
   private pendingPrivacyAgree: (() => void) | undefined = undefined
   private huaweiLoginController: loginComponentManager.LoginWithHuaweiIDButtonController =
     new loginComponentManager.LoginWithHuaweiIDButtonController()
@@ -182,8 +269,7 @@ export struct LoginPage {
   private privacyDialogController: CustomDialogController = new CustomDialogController({
     builder: PrivacyConfirmDialog({
       onAgree: () => {
-        this.privacyAccepted = true
-        this.syncHuaweiAgreement()
+        this.setPrivacyAccepted(true)
         const action = this.pendingPrivacyAgree
         this.pendingPrivacyAgree = undefined
         if (action) {
@@ -199,6 +285,34 @@ export struct LoginPage {
 
   private isKeyboardVisible(): boolean {
     return this.keyHeight > CloudThemeToken.zero
+  }
+
+  // logo 随键盘缩放，单独扣掉；剩下的部分只随登录步骤变化，键盘弹出前后不变
+  private updateContentNoLogoHeight(): void {
+    this.contentNoLogoHeight = Math.max(CloudThemeToken.zero, this.loginContentHeight - this.loginLogoHeight)
+  }
+
+  // 键盘弹出后（页面缩到键盘上方、logo 为紧凑尺寸）主内容下方还剩的高度
+  private keyboardFreeHeight(): number {
+    const bodyInner = this.loginBodyHeight - this.keyHeight -
+      CloudThemeToken.loginPageVerticalPadding - CloudThemeToken.spacingSection
+    return bodyInner - this.contentNoLogoHeight - CloudThemeToken.loginLogoCompactWidth - CloudThemeToken.loginPageGap
+  }
+
+  private shouldShowFooterIcons(): boolean {
+    return !this.isKeyboardVisible() || this.keyboardFreeHeight() >= this.footerIconsHeight
+  }
+
+  private shouldShowPrivacy(): boolean {
+    return !this.isKeyboardVisible() ||
+      this.keyboardFreeHeight() >= this.footerIconsHeight + CloudThemeToken.loginFooterGap + this.privacyHeight
+  }
+
+  // 底部两块的进出场：淡出时向下移出，键盘收起时从下方淡入回来
+  private footerItemTransition(): TransitionEffect {
+    return TransitionEffect.OPACITY
+      .combine(TransitionEffect.translate({ y: CloudThemeToken.loginPrivacyExitOffsetY }))
+      .animation({ duration: CloudThemeToken.loginTransitionDuration })
   }
 
   private requestOtpFocus(attempt: number = CloudThemeToken.zero): void {
@@ -237,24 +351,47 @@ export struct LoginPage {
       return;
     }
 
+    // 默认的键盘避让只保证获得焦点的输入框露出来，下面的登录按钮会被挡住一截（OTP 一步最明显）；
+    // 登录页期间改为 RESIZE：页面缩到键盘上方，配合键盘弹出时缩小 logo，按钮始终完整可见。离开时在 aboutToDisappear 恢复
+    uiContext.setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+
     window.getLastWindow(hostContext).then(currentWindow => {
       // 设置窗口的布局为沉浸式布局
       try {
         currentWindow.setWindowLayoutFullScreen(true);
-        let property = currentWindow.getWindowProperties();
+        // 页面出现时键盘可能已经弹着
+        const avoidArea = currentWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD);
+        this.keyHeight = uiContext.px2vp(avoidArea.bottomRect.height);
 
-        // 初始化窗口高度
-        let avoidArea = currentWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD);
-        this.scrollHeight = uiContext.px2vp(property.windowRect.height - avoidArea.bottomRect.height);
-
-        // 监听软键盘的隐藏和显示
-        currentWindow.on('avoidAreaChange', data => {
+        // 监听软键盘的隐藏和显示；logo 缩放与底部区域显隐一起过渡
+        this.avoidAreaListener = (data: window.AvoidAreaOptions) => {
           if (data.type == window.AvoidAreaType.TYPE_KEYBOARD) {
-            this.keyHeight = uiContext.px2vp(data.area.bottomRect.height);
-            this.scrollHeight = uiContext.px2vp(currentWindow.getWindowProperties().windowRect.height - data.area.bottomRect.height);
-            return;
+            const height = uiContext.px2vp(data.area.bottomRect.height)
+            // 收起软键盘时输入框焦点还在，候选浮层跟着收起，免得盖着「继续」按钮；键盘再弹出时恢复
+            const wasVisible = this.isKeyboardVisible()
+            // 页面要跟着键盘缩放一段动画：从这里到动画的 onFinish 之间先不弹候选
+            const resizing = height !== this.keyHeight
+            const resizeSeq = resizing ? this.beginKeyboardResize() : this.suggestResizeSeq
+            if (height > CloudThemeToken.zero && !wasVisible) {
+              this.suggestDismissed = false
+            } else if (height <= CloudThemeToken.zero && wasVisible) {
+              this.suggestDismissed = true
+            }
+            uiContext.animateTo({
+              duration: CloudThemeToken.loginTransitionDuration,
+              curve: Curve.EaseOut,
+              onFinish: () => {
+                if (resizing) {
+                  this.endKeyboardResize(resizeSeq)
+                }
+              }
+            }, () => {
+              this.keyHeight = height;
+            });
           }
-        })
+        };
+        currentWindow.on('avoidAreaChange', this.avoidAreaListener);
+        this.keyboardWindow = currentWindow;
       } catch (err) {
         AppLogger.error('LoginPage', `Window layout init failed: ${(err as Error)?.message ?? err}`)
       }
@@ -262,6 +399,11 @@ export struct LoginPage {
       AppLogger.error('LoginPage', `getLastWindow failed: ${err.message}`)
     })
 
+    this.history = LoginHistoryStore.list()
+    this.watchPhysicalKeyboard()
+    // 同意过当前版本的隐私政策就不再要求勾选（官方 FAQ 建议持久化这份选择），见 PrivacyConsentStore
+    this.privacyAccepted = PrivacyConsentStore.hasConsented()
+    this.privacyRemembered = this.privacyAccepted
     if (this.routeParam) {
       this.nextPage = this.routeParam.nextPage
       this.applyRouteLoginParam(this.routeParam)
@@ -270,6 +412,29 @@ export struct LoginPage {
     this.refreshActiveUser()
     this.prefillActiveUserForRelogin()
     this.syncHuaweiAgreement()
+  }
+
+  aboutToDisappear(): void {
+    clearTimeout(this.suggestKeyboardWaitTimer)
+    if (this.inputDeviceListener) {
+      try {
+        inputDevice.off('change', this.inputDeviceListener)
+      } catch (err) {
+        AppLogger.warn('LoginPage', `off input device change failed: ${(err as Error)?.message ?? err}`)
+      }
+      this.inputDeviceListener = undefined
+    }
+    // 键盘避让是整个窗口的设置，离开登录页恢复系统默认
+    this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.OFFSET)
+    if (this.keyboardWindow && this.avoidAreaListener) {
+      try {
+        this.keyboardWindow.off('avoidAreaChange', this.avoidAreaListener)
+      } catch (err) {
+        AppLogger.warn('LoginPage', `off avoidAreaChange failed: ${(err as Error)?.message ?? err}`)
+      }
+    }
+    this.keyboardWindow = undefined
+    this.avoidAreaListener = undefined
   }
 
   private refreshActiveUser(): void {
@@ -324,104 +489,228 @@ export struct LoginPage {
     this.address = normalized
   }
 
+  // 顶栏走 HdsNavigation 标题栏：返回键用 HDS 原生 backIcon（只在账号密码 / 两步验证步骤出现），
+  // 在沉浸光感生效范围内，效果随设备档位由系统自适应；标题栏透明，登录内容版式不变
   build() {
-    Row() {
-      Column({ space: CloudThemeToken.loginPageGap }) {
-      Column() {
-        Row() {
-          CloudIconButton({
-            icon: $r('app.media.ic_back'),
-            buttonSize: CloudThemeToken.iconButtonSize,
-            iconSize: CloudThemeToken.actionIconSize,
-            buttonBackground: CloudThemeToken.surfaceSubtle,
-            iconColor: CloudThemeToken.textPrimary,
-            onAction: () => {
-              if (this.needs2FA) {
-                this.needs2FA = false
-              } else {
-                this.loginTitle = $r('app.string.website_title')
-                this.websiteInvalid = false
-              }
-            }
-          })
-        }
-        .height(CloudThemeToken.loginBackRowHeight)
-        .margin({ top: CloudThemeToken.loginBackTopMargin })
-        .width('100%')
-        .justifyContent(FlexAlign.Start)
-        .visibility(this.websiteInvalid ? Visibility.Visible : Visibility.Hidden)
-        .animation({ duration: CloudThemeToken.loginTransitionDuration })
-
-        Column({ space: CloudThemeToken.loginContentGap }) {
-          // 显示login及标题
-          this.showLoginHeader()
-          // 根据状态显示不同输入框
-          if (!this.websiteInvalid) {
-            this.showWebsiteInput()
-          } else if (this.needs2FA) {
-            this.showOtpInput()
-          } else {
-            this.showLoginInput()
-          }
-          // 继续按钮
-          this.buttonContinue();
-          // 提示
-          if (!this.websiteInvalid) {
-            Text($r("app.string.login_tips"))
-              .fontSize(CloudThemeToken.loginTipsTextSize)
-              .fontColor(CloudThemeToken.textSecondary)
-              .margin({
-                left: CloudThemeToken.loginTipsHorizontalMargin,
-                right: CloudThemeToken.loginTipsHorizontalMargin
-              })
-          }
-        }
-        .width('100%')
-      }
-
-      if (!this.isKeyboardVisible()) {
-        Column({ space: CloudThemeToken.loginFooterGap }) {
-          // 扫描添加及历史账户
-          this.buttonScanAndUsers()
-
-          if (this.showCloudRestoreEntry) {
-            Text('用华为账号恢复已保存的账号')
-              .fontSize(CloudThemeToken.loginPrivacyTextSize)
-              .fontColor(CloudThemeToken.textSecondary)
-          }
-
-          // 隐私条款声明
-          this.privacyText()
-        }
-        .transition(TransitionEffect.OPACITY.animation({ duration: CloudThemeToken.loginTransitionDuration }))
-      }
-      }
-      .height("100%")
-      .width(this.sheetLayoutWidth >= CloudThemeToken.loginContentMaxWidth
-        ? CloudThemeToken.loginContentMaxWidth
-        : '100%')
-      .padding({
-        top: CloudThemeToken.loginPageVerticalPadding,
-        left: CloudThemeToken.pagePadding,
-        right: CloudThemeToken.pagePadding,
-        bottom: this.keyHeight ? CloudThemeToken.zero
-          : CloudThemeToken.loginPageVerticalPadding + this.bottomRectHeight
-      })
-      .justifyContent(FlexAlign.SpaceBetween)
+    HdsNavigation() {
+      this.loginBody()
     }
     .width("100%")
     .height("100%")
-    .backgroundColor(CloudThemeToken.background)
-    .justifyContent(FlexAlign.Center)
+    .mode(NavigationMode.Stack)
+    .hideToolBar(true)
+    .hideBackButton(!this.websiteInvalid)
+    .titleMode(HdsNavigationTitleMode.MINI)
+    .titleBar({
+      content: {
+        title: {
+          mainTitle: ' '
+        },
+        backIcon: {
+          icon: $r('app.media.ic_back'),
+          action: () => {
+            this.onLoginBack()
+          }
+        },
+        stackBuilder: () => {
+          this.titleDragStrip()
+        },
+        divider: {
+          showType: DividerShowType.OFF
+        }
+      },
+      style: {
+        scrollEffectOpts: {
+          enableScrollEffect: false
+        },
+        originalStyle: {
+          contentStyle: {
+            // 置透明露出 HDS 标题栏材质（效果随设备档位由系统自适应）；<26 实色
+            backIconStyle: {
+              backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.surfaceSubtle),
+              iconColor: CloudThemeToken.textPrimary
+            }
+          }
+        },
+        systemMaterialEffect: {
+          materialType: hdsMaterial.MaterialType.ADAPTIVE,
+          materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE
+        }
+      },
+      padding: {
+        start: LengthMetrics.vp(CloudThemeToken.spacingPage),
+        end: this.titleButtonInsetEnd > 0 ?
+          LengthMetrics.vp(this.titleButtonInsetEnd + CloudThemeToken.spacingCard) : undefined
+      },
+      avoidLayoutSafeArea: true,
+      enableComponentSafeArea: false
+    })
     .bindSheet($$this.showUserSwitchSheet, this.userSwitchSheet(), {
       detents: [SheetSize.FIT_CONTENT],
+      // 宽屏居中弹窗不认 detents，高度单独给成按内容，否则固定高、内容下方大片留白
+      height: SheetSize.FIT_CONTENT,
       title: { title: '选择账号' },
       showClose: true,
-      backgroundColor: CloudThemeToken.background,
+      backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.background),
+      systemMaterial: CloudMaterial.sheetMaterial(),
       preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
       width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
       onDisappear: () => {
         this.showUserSwitchSheet = false
+      }
+    })
+    .backgroundColor(CloudThemeToken.background)
+  }
+
+  private onLoginBack(): void {
+    if (this.needs2FA) {
+      this.needs2FA = false
+    } else {
+      this.loginTitle = $r('app.string.website_title')
+      this.websiteInvalid = false
+    }
+  }
+
+  // 2in1 隐藏系统标题栏后登录页没有其它可拖处：标题栏里返回键右侧整段作为窗口拖动带
+  @Builder titleDragStrip() {
+    Row() {
+      Blank()
+        .layoutWeight(1)
+        .height('100%')
+        .onTouch((event: TouchEvent) => {
+          WindowMover.onTouch(event)
+        })
+    }
+    .width('100%')
+    .height('100%')
+    .padding({
+      left: CloudThemeToken.spacingPage + CloudThemeToken.iconButtonSize + CloudThemeToken.spacingSection,
+      right: this.titleButtonInsetEnd
+    })
+  }
+
+  @Builder loginBody() {
+    Stack({ alignContent: Alignment.Top }) {
+      Row() {
+        Column({ space: CloudThemeToken.loginPageGap }) {
+        Column() {
+          // 原返回键行，返回键已移到 HDS 标题栏；保留同高占位，登录内容版式不变
+          Row()
+            .height(CloudThemeToken.loginBackRowHeight)
+            .margin({ top: CloudThemeToken.loginBackTopMargin })
+            .width('100%')
+
+          Column({ space: CloudThemeToken.loginContentGap }) {
+            // 显示login及标题
+            this.showLoginHeader()
+            // 根据状态显示不同输入框
+            if (!this.websiteInvalid) {
+              this.showWebsiteInput()
+            } else if (this.needs2FA) {
+              this.showOtpInput()
+            } else {
+              this.showLoginInput()
+            }
+            // 继续按钮
+            this.buttonContinue();
+            // 提示
+            if (!this.websiteInvalid) {
+              Text($r("app.string.login_tips"))
+                .fontSize(CloudThemeToken.loginTipsTextSize)
+                .fontColor(CloudThemeToken.textSecondary)
+                .margin({
+                  left: CloudThemeToken.loginTipsHorizontalMargin,
+                  right: CloudThemeToken.loginTipsHorizontalMargin
+                })
+                // 候选浮层盖在它上面时会露出半行，先藏起来；只藏不移除，免得内容高度变化带动底部区域显隐
+                .visibility(this.isSuggestVisible() ? Visibility.Hidden : Visibility.Visible)
+            }
+          }
+          .width('100%')
+        }
+        .onAreaChange((_oldArea: Area, newArea: Area) => {
+          this.loginContentHeight = Number(newArea.height)
+          this.updateContentNoLogoHeight()
+        })
+
+        // 键盘弹出时页面缩到键盘上方：底部两块按剩余空间决定显隐（各步骤内容高度、各机型键盘高度都不同），
+        // 放得下就贴在键盘上方填掉空白，放不下就向下淡出收起
+        Column({ space: CloudThemeToken.loginFooterGap }) {
+          // 扫描添加及历史账户
+          if (this.shouldShowFooterIcons()) {
+            Column() {
+              this.buttonScanAndUsers()
+            }
+            .onAreaChange((_oldArea: Area, newArea: Area) => {
+              this.footerIconsHeight = Number(newArea.height)
+            })
+            .transition(this.footerItemTransition())
+          }
+
+          // 隐私条款声明
+          if (this.shouldShowPrivacy()) {
+            Column() {
+              this.privacyText()
+            }
+            .onAreaChange((_oldArea: Area, newArea: Area) => {
+              this.privacyHeight = Number(newArea.height)
+            })
+            .transition(this.footerItemTransition())
+          }
+        }
+        // 固定整行宽：某一块收起时本列若随内容缩窄，正在淡出的那块会跟着重排，看起来像向右移出
+        .width('100%')
+        }
+        .onAreaChange((_oldArea: Area, newArea: Area) => {
+          // 只记未弹键盘时的总高；弹键盘后的可用高按「总高 − 键盘高」推算，切换那一刻不会因测量滞后而闪一下
+          if (!this.isKeyboardVisible()) {
+            this.loginBodyHeight = Number(newArea.height)
+          }
+        })
+        .height("100%")
+        .width(this.sheetLayoutWidth >= CloudThemeToken.loginContentMaxWidth
+          ? CloudThemeToken.loginContentMaxWidth
+          : '100%')
+        .padding({
+          top: CloudThemeToken.loginPageVerticalPadding,
+          left: CloudThemeToken.pagePadding,
+          right: CloudThemeToken.pagePadding,
+          // 键盘弹出时页面已缩到键盘上方，底部只留一道间隙，图标不贴着键盘
+          bottom: this.isKeyboardVisible() ? CloudThemeToken.spacingSection
+            : CloudThemeToken.loginPageVerticalPadding + this.bottomRectHeight
+        })
+        .justifyContent(FlexAlign.SpaceBetween)
+      }
+      .width("100%")
+      .height("100%")
+      .backgroundColor(CloudThemeToken.background)
+      .justifyContent(FlexAlign.Center)
+      // 点 logo、标题、空白处收起候选；输入框、按钮等自带点击的子组件优先响应，不会走到这里
+      .onClick(() => {
+        this.dismissSuggest()
+      })
+    }
+    .width("100%")
+    .height("100%")
+    .onAreaChange((_oldArea: Area, newArea: Area) => {
+      this.bodyAnchor = anchorOf(newArea)
+    })
+  }
+
+  // 气泡内容：网址 / 用户名两个输入框共用，按当前获焦的那个出候选
+  @Builder suggestPanel() {
+    LoginSuggestPanel({
+      header: this.suggestField === SUGGEST_USER ? '在这个站点用过的账号' : '最近使用的站点',
+      items: this.suggestItems(),
+      query: this.suggestQuery(),
+      activeIndex: this.suggestActive,
+      isUser: this.suggestField === SUGGEST_USER,
+      maxPanelHeight: this.suggestMaxHeight(),
+      onPick: (index: number) => {
+        this.pickSuggestion(index)
+      },
+      onRemove: (index: number) => {
+        this.removeSuggestion(index)
       }
     })
   }
@@ -437,6 +726,9 @@ export struct LoginPage {
           onSuccess: (data: SiteConfig) => {
             this.loginTitle = data.title
             this.websiteInvalid = true
+            LoginHistoryStore.recordSite(this.protocol + this.address)
+            this.history = LoginHistoryStore.list()
+            this.prefillRecentUsername()
             if (this.scanShouldAutoLogin && this.username.length > 0 && this.password.length > 0) {
               this.scanShouldAutoLogin = false
               showToastTips('已识别账号密码，正在登录', ToastType.Info)
@@ -493,6 +785,7 @@ export struct LoginPage {
     }
     ActiveAccount.apply(this.username, dbUserInfo.url)
     UserDatabase.insertUserInfo(dbUserInfo)
+    LoginHistoryStore.recordLogin(dbUserInfo.url, this.username)
     AvatarUtil.refreshDbUserAvatar(dbUserInfo).catch((err: Error) => {
       AppLogger.warn('LoginPage', `refresh avatar cache failed: ${err.message}`)
     })
@@ -838,7 +1131,7 @@ export struct LoginPage {
         this.username = this.getScannedUserName(userInfo)
         this.password = ''
         if (this.username.length === 0) {
-          this.username = 'scan-login'
+          this.username = Constant.SCAN_LOGIN_FALLBACK_USERNAME
         }
         this.saveUserAndNavigate(userInfo)
       },
@@ -966,7 +1259,12 @@ export struct LoginPage {
   @Builder showLoginHeader() {
     Image(this.websiteLogo)
       .draggable(false)
-      .width(CloudThemeToken.loginLogoWidth)
+      // 键盘弹出时缩小，给输入框和登录按钮让出高度
+      .width(this.isKeyboardVisible() ? CloudThemeToken.loginLogoCompactWidth : CloudThemeToken.loginLogoWidth)
+      .onAreaChange((_oldArea: Area, newArea: Area) => {
+        this.loginLogoHeight = Number(newArea.height)
+        this.updateContentNoLogoHeight()
+      })
 
     Text(this.loginTitle)
       .fontSize(CloudThemeToken.loginTitleSize)
@@ -1021,13 +1319,14 @@ export struct LoginPage {
 
   @Builder showWebsiteInput() {
     Row() {
-      Image($r("app.media.ic_worldclock_fill"))
+      Image($r("app.media.ic_login_globe"))
         .width(CloudThemeToken.loginInputIconSize)
         .margin({
           left: CloudThemeToken.loginWebsiteIconHorizontalMargin,
           right: CloudThemeToken.loginWebsiteIconHorizontalMargin
         })
-        .fillColor(CloudThemeToken.primary)
+        .fillColor(CloudThemeToken.textSecondary)
+        .draggable(false)
 
       Text(this.protocol)
         .fontColor(CloudThemeToken.textSecondary)
@@ -1040,13 +1339,55 @@ export struct LoginPage {
         .placeholderColor(CloudThemeToken.textSecondary)
         .enterKeyType(EnterKeyType.Next)
         .onChange((value) => {
-          this.address = value
+          // 选中候选回填网址时也会回调到这里，值没变就别把刚收起的候选又弹出来
+          if (value !== this.address) {
+            this.address = value
+            this.resetSuggest()
+          }
         })
+        .onFocus(() => {
+          this.onSuggestFocus(SUGGEST_SITE)
+        })
+        // 已获焦时再点不会回调 onFocus：点空白收起候选后，再点输入框要能重新弹出来
+        .onClick(() => {
+          this.resetSuggest()
+        })
+        .onBlur(() => {
+          this.onSuggestBlur(SUGGEST_SITE)
+        })
+        .onKeyPreIme((event: KeyEvent) => this.handleSuggestKey(event))
         .onSubmit(() => {
+          if (this.suggestActive !== SUGGEST_NO_ACTIVE && this.isSuggestVisible()) {
+            this.pickSuggestion(this.suggestActive)
+            return
+          }
           this.submitLoginStep()
         })
     }
     .rowCommonStyle()
+    .onAreaChange((_oldArea: Area, newArea: Area) => {
+      this.siteAnchor = anchorOf(newArea)
+    })
+    // 候选用系统气泡承载：Popup 在沉浸光感生效范围内，26+ 由材质接管底色、描边和投影；
+    // 气泡默认不抢焦点，输入框焦点和软键盘都保留，显隐完全由状态驱动
+    .bindPopup(this.isSuggestShownFor(SUGGEST_SITE), {
+      builder: this.suggestPanel,
+      placement: Placement.Bottom,
+      enableArrow: false,
+      targetSpace: CloudThemeToken.loginSuggestGap,
+      width: this.siteAnchor.width,
+      radius: CloudThemeToken.controlRadiusLg,
+      mask: false,
+      popupColor: CloudMaterial.materialSurface(CloudThemeToken.surface),
+      backgroundBlurStyle: BlurStyle.NONE,
+      systemMaterial: CloudMaterial.popupMaterial(),
+      onStateChange: (event: PopupStateChangeParam) => {
+        this.onSuggestPopupStateChange(SUGGEST_SITE, event.isVisible)
+      },
+      onWillDismiss: (_action: DismissPopupAction) => {
+        this.dismissSuggest()
+      }
+    })
   }
 
   @Builder showOtpInput() {
@@ -1057,52 +1398,13 @@ export struct LoginPage {
         .width('100%')
         .textAlign(TextAlign.Center)
 
-      Stack() {
-        Row({ space: CloudThemeToken.loginOtpCellGap }) {
-          ForEach(this.otpIndexes, (item: number) => {
-            Column() {
-              Text(item < this.otpCode.length ? this.otpCode[item] : '')
-                .fontSize(CloudThemeToken.loginOtpCellTextSize)
-                .fontWeight(FontWeight.Bold)
-            }
-            .width(CloudThemeToken.loginOtpCellWidth)
-            .height(CloudThemeToken.loginOtpCellHeight)
-            .justifyContent(FlexAlign.Center)
-            .alignItems(HorizontalAlign.Center)
-            .borderRadius(CloudThemeToken.otpCellRadius)
-            .backgroundColor(CloudThemeToken.surface)
-            .border({
-              width: CloudThemeToken.loginOtpBorderWidth,
-              color: this.otpCode.length === item
-                ? CloudThemeToken.primary
-                : CloudThemeToken.transparent
-            })
-          }, (item: number) => item.toString())
+      OtpInput({
+        code: $otpCode,
+        inputId: this.otpInputId,
+        onComplete: () => {
+          this.submitOtp()
         }
-        .justifyContent(FlexAlign.Center)
-        .width('100%')
-
-        TextInput()
-          .id(this.otpInputId)
-          .type(InputType.Number)
-          .maxLength(CloudThemeToken.loginOtpLength)
-          .width('100%')
-          .height(CloudThemeToken.loginOtpCellHeight)
-          .opacity(CloudThemeToken.invisibleOpacity)
-          .defaultFocus(true)
-          .enterKeyType(EnterKeyType.Go)
-          .onChange((value) => {
-            this.otpCode = value
-            if (value.length === CloudThemeToken.loginOtpLength) {
-              this.submitOtp()
-            }
-          })
-          .onSubmit(() => {
-            this.submitOtp()
-          })
-      }
-      .width('100%')
-      .height(CloudThemeToken.loginOtpCellHeight)
+      })
     }
   }
 
@@ -1110,13 +1412,13 @@ export struct LoginPage {
     Column({ space: CloudThemeToken.loginInputGroupGap }) {
       // 用户名
       Row() {
-        Image($r("app.media.ic_envelope"))
+        Image($r("app.media.ic_login_mail"))
           .width(CloudThemeToken.loginInputIconSize)
           .margin({
             left: CloudThemeToken.loginInputIconHorizontalMargin,
             right: CloudThemeToken.loginInputIconHorizontalMargin
           })
-          .fillColor(CloudThemeToken.primary)
+          .fillColor(CloudThemeToken.textSecondary)
           .draggable(false)
 
         TextInput({ placeholder: $r("app.string.login_user"), text: this.username })
@@ -1126,9 +1428,26 @@ export struct LoginPage {
           .placeholderColor(CloudThemeToken.textSecondary)
           .enterKeyType(EnterKeyType.Next)
           .onChange((value) => {
-            this.username = value
+            if (value !== this.username) {
+              this.username = value
+              this.resetSuggest()
+            }
           })
+          .onFocus(() => {
+            this.onSuggestFocus(SUGGEST_USER)
+          })
+          .onClick(() => {
+            this.resetSuggest()
+          })
+          .onBlur(() => {
+            this.onSuggestBlur(SUGGEST_USER)
+          })
+          .onKeyPreIme((event: KeyEvent) => this.handleSuggestKey(event))
           .onSubmit(() => {
+            if (this.suggestActive !== SUGGEST_NO_ACTIVE && this.isSuggestVisible()) {
+              this.pickSuggestion(this.suggestActive)
+              return
+            }
             if (this.password.length === CloudThemeToken.zero) {
               this.focusInput(this.passwordInputId)
               return
@@ -1137,16 +1456,39 @@ export struct LoginPage {
           })
       }
       .rowCommonStyle()
+      .onAreaChange((_oldArea: Area, newArea: Area) => {
+        this.userAnchor = anchorOf(newArea)
+      })
+      // 候选用系统气泡承载：Popup 在沉浸光感生效范围内，26+ 由材质接管底色、描边和投影；
+      // 气泡默认不抢焦点，输入框焦点和软键盘都保留，显隐完全由状态驱动
+      .bindPopup(this.isSuggestShownFor(SUGGEST_USER), {
+        builder: this.suggestPanel,
+        placement: Placement.Bottom,
+        enableArrow: false,
+        targetSpace: CloudThemeToken.loginSuggestGap,
+        width: this.userAnchor.width,
+        radius: CloudThemeToken.controlRadiusLg,
+        mask: false,
+        popupColor: CloudMaterial.materialSurface(CloudThemeToken.surface),
+        backgroundBlurStyle: BlurStyle.NONE,
+        systemMaterial: CloudMaterial.popupMaterial(),
+        onStateChange: (event: PopupStateChangeParam) => {
+          this.onSuggestPopupStateChange(SUGGEST_USER, event.isVisible)
+        },
+        onWillDismiss: (_action: DismissPopupAction) => {
+          this.dismissSuggest()
+        }
+      })
 
       // 密码
       Row() {
-        Image($r("app.media.ic_key_horizontal"))
+        Image($r("app.media.ic_login_lock"))
           .width(CloudThemeToken.loginInputIconSize)
           .margin({
             left: CloudThemeToken.loginInputIconHorizontalMargin,
             right: CloudThemeToken.loginInputIconHorizontalMargin
           })
-          .fillColor(CloudThemeToken.primary)
+          .fillColor(CloudThemeToken.textSecondary)
           .draggable(false)
 
         TextInput({ placeholder: $r("app.string.login_password"), text: this.password })
@@ -1172,48 +1514,61 @@ export struct LoginPage {
       TransitionEffect.OPACITY.animation({ duration: CloudThemeToken.loginInputDisappearDuration })))
   }
 
+  // 底部入口：与我的页同一套线性图标，不加底色，下方配文字说明用途
+  @Builder footerEntry(icon: Resource, label: string, onAction: () => void) {
+    Column({ space: CloudThemeToken.loginFooterLabelGap }) {
+      Image(icon)
+        .width(CloudThemeToken.loginFooterIconSize)
+        .height(CloudThemeToken.loginFooterIconSize)
+        .fillColor(CloudThemeToken.textPrimary)
+        .draggable(false)
+      Text(label)
+        .fontSize(CloudThemeToken.textSizeSmall)
+        .fontColor(CloudThemeToken.textSecondary)
+    }
+    .padding(CloudThemeToken.loginFooterItemPadding)
+    .borderRadius(CloudThemeToken.controlRadius)
+    .alignItems(HorizontalAlign.Center)
+    .hoverEffect(HoverEffect.Highlight)
+    .clickEffect({ level: ClickEffectLevel.LIGHT })
+    .accessibilityText(label)
+    .onClick(() => onAction())
+  }
+
   @Builder buttonScanAndUsers() {
     Row({ space: CloudThemeToken.loginFooterButtonGap }) {
+      this.footerEntry($r("app.media.ic_login_scan"), '扫码登录', () => {
+        this.startScanLogin()
+      })
+
+      this.footerEntry($r("app.media.ic_mine_switch_account"), '已保存账号', () => {
+        this.refreshActiveUser()
+        this.showUserSwitchSheet = true
+      })
+
       // 华为账号标识受品牌规范约束，只能用官方组件渲染，样式参数之外的外观不可改。
-      // 用白底红标而不是黑色实心：按钮盒子和相邻两个一样是 36vp，黑色块的视觉重量会显得更大。
+      // 用 ICON_WHITE 白底红标：与相邻 footerEntry 同构（图标 + 文字竖排），作为第三个恢复入口
       if (this.showCloudRestoreEntry) {
-        LoginWithHuaweiIDButton({
-          params: {
-            style: loginComponentManager.Style.ICON_WHITE,
-            iconRadius: CloudThemeToken.loginFooterHuaweiIconRadius,
-            loginType: loginComponentManager.LoginType.ID,
-            supportDarkMode: true
-          },
-          controller: this.huaweiLoginController
-        })
+        Column({ space: CloudThemeToken.loginFooterLabelGap }) {
+          LoginWithHuaweiIDButton({
+            params: {
+              style: loginComponentManager.Style.ICON_WHITE,
+              iconRadius: CloudThemeToken.loginFooterHuaweiIconRadius,
+              loginType: loginComponentManager.LoginType.ID,
+              supportDarkMode: true
+            },
+            controller: this.huaweiLoginController
+          })
+          Text('账号恢复')
+            .fontSize(CloudThemeToken.textSizeSmall)
+            .fontColor(CloudThemeToken.textSecondary)
+        }
+        .padding(CloudThemeToken.loginFooterItemPadding)
+        .borderRadius(CloudThemeToken.controlRadius)
+        .alignItems(HorizontalAlign.Center)
       }
-
-      CloudIconButton({
-        icon: $r("app.media.ic_line_viewfinder"),
-        buttonSize: CloudThemeToken.smallIconButtonSize,
-        iconSize: CloudThemeToken.smallIconButtonSize,
-        iconPadding: CloudThemeToken.loginFooterIconPadding,
-        buttonBackground: CloudThemeToken.surface,
-        iconColor: CloudThemeToken.primary,
-        onAction: () => {
-          this.startScanLogin()
-        }
-      })
-
-      CloudIconButton({
-        icon: $r("app.media.ic_person_2"),
-        buttonSize: CloudThemeToken.smallIconButtonSize,
-        iconSize: CloudThemeToken.smallIconButtonSize,
-        iconPadding: CloudThemeToken.loginFooterIconPadding,
-        buttonBackground: CloudThemeToken.surface,
-        iconColor: CloudThemeToken.textSecondary,
-        onAction: () => {
-          this.refreshActiveUser()
-          this.showUserSwitchSheet = true
-        }
-      })
-
     }
+    .alignItems(ItemAlign.End)
   }
 
   @Builder userSwitchSheet() {
@@ -1236,32 +1591,340 @@ export struct LoginPage {
   }
 
   @Builder privacyText() {
-    Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center, alignItems: ItemAlign.Center }) {
-      Checkbox({ name: 'login_privacy', group: 'login' })
-        .select(this.privacyAccepted)
-        .selectedColor(CloudThemeToken.primary)
-        .width(CloudThemeToken.loginPrivacyCheckboxSize)
-        .height(CloudThemeToken.loginPrivacyCheckboxSize)
-        .margin({ right: CloudThemeToken.loginPrivacyCheckboxGap })
-        .onChange((value: boolean) => {
-          this.privacyAccepted = value
-          this.syncHuaweiAgreement()
-        })
-
-      Text($r('app.string.login_service_prefix'))
-        .fontSize(CloudThemeToken.loginPrivacyTextSize)
-        .fontColor(CloudThemeToken.textSecondary)
-        .onClick(() => {
-          this.privacyAccepted = !this.privacyAccepted
-          this.syncHuaweiAgreement()
-        })
-
-      Hyperlink(Constant.PRIVACY_POLICY_URL, $r("app.string.hyperlink_app_privacy")) {
+    if (this.privacyRemembered) {
+      // 同意过当前版本：不再摆一个打好勾的框（容易被当成默认勾选），只提示已同意并保留查看入口
+      Row({ space: CloudThemeToken.loginPrivacyCheckboxGap }) {
+        Image($r('app.media.ic_checkmark_circle'))
+          .width(CloudThemeToken.loginPrivacyCheckboxSize)
+          .height(CloudThemeToken.loginPrivacyCheckboxSize)
+          .fillColor(CloudThemeToken.primary)
+          .draggable(false)
+        // 文字与链接紧挨着：全角书名号自带留白，再加行间距就像多了个空格
+        Row() {
+          Text('已同意')
+            .fontSize(CloudThemeToken.loginPrivacyTextSize)
+            .fontColor(CloudThemeToken.textSecondary)
+          Hyperlink(PrivacyConsentStore.policyUrl(), '《隐私政策》') {
+          }
+          .color(CloudThemeToken.primary)
+          .height(CloudThemeToken.loginPrivacyLinkHeight)
+        }
       }
-      .color(CloudThemeToken.primary)
-      .height(CloudThemeToken.loginPrivacyLinkHeight)
+      .width("100%")
+      .justifyContent(FlexAlign.Center)
+    } else {
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center, alignItems: ItemAlign.Center }) {
+        Checkbox({ name: 'login_privacy', group: 'login' })
+          .select(this.privacyAccepted)
+          .selectedColor(CloudThemeToken.primary)
+          .width(CloudThemeToken.loginPrivacyCheckboxSize)
+          .height(CloudThemeToken.loginPrivacyCheckboxSize)
+          .margin({ right: CloudThemeToken.loginPrivacyCheckboxGap })
+          .onChange((value: boolean) => {
+            this.setPrivacyAccepted(value)
+          })
+
+        Text($r('app.string.login_service_prefix'))
+          .fontSize(CloudThemeToken.loginPrivacyTextSize)
+          .fontColor(CloudThemeToken.textSecondary)
+          .onClick(() => {
+            this.setPrivacyAccepted(!this.privacyAccepted)
+          })
+
+        Hyperlink(PrivacyConsentStore.policyUrl(), $r("app.string.hyperlink_app_privacy")) {
+        }
+        .color(CloudThemeToken.primary)
+        .height(CloudThemeToken.loginPrivacyLinkHeight)
+      }
+      .width("100%")
     }
-    .width("100%")
+  }
+
+  // 勾选框、文字、确认框三处同意入口共用：同意即落盘，登录前又取消勾选则清掉；
+  // 华为账号组件的协议状态跟着同一份开关走，避免两处状态漂移
+  private setPrivacyAccepted(accepted: boolean): void {
+    this.privacyAccepted = accepted
+    if (accepted) {
+      PrivacyConsentStore.recordConsent()
+    } else {
+      PrivacyConsentStore.clearConsent()
+    }
+    this.syncHuaweiAgreement()
+  }
+
+  private onSuggestFocus(field: string): void {
+    if (field === SUGGEST_USER) {
+      this.savedAccounts = UserDatabase.listUserInfo()
+    }
+    this.suggestField = field
+    this.resetSuggest()
+    this.awaitKeyboardIfNeeded()
+  }
+
+  /**
+   * 软键盘开始弹出 / 收起：页面跟着缩放、输入框随 logo 动画移动，这段期间不弹候选，由动画的 onFinish 解除。
+   * 原因（Pura X View 实测）：键盘弹起时页面立刻缩到键盘上方，输入框却还在动画起点，气泡按起点位置排版，
+   * 矮屏上放不下就被系统直接关掉（不走 onWillDismiss），而 show 一直是 true、没有从关到开的变化，
+   * 要等下一次刷新才重新弹出，表现为「闪一下就没了，打字又出来」。等动画结束、输入框到位再弹就不会放不下。
+   * 返回本段序号：键盘高度连续变化时只认最后一段动画的结束。
+   */
+  private beginKeyboardResize(): number {
+    this.suggestResizeSeq++
+    this.suggestKeyboardResizing = true
+    // 等到了键盘回调，获焦时的兜底等待就不用了
+    clearTimeout(this.suggestKeyboardWaitTimer)
+    this.suggestKeyboardWaitTimer = -1
+    this.suggestAwaitingKeyboard = false
+    return this.suggestResizeSeq
+  }
+
+  private endKeyboardResize(seq: number): void {
+    if (seq === this.suggestResizeSeq) {
+      this.suggestKeyboardResizing = false
+    }
+  }
+
+  /**
+   * 刚获焦且软键盘没弹着：没接实体键盘时软键盘一定会弹（实测 60~190ms 才开始，输入法冷启动时更晚），
+   * 先等它的回调（beginKeyboardResize）接管，免得先弹出来又被收走。接着实体键盘时系统不弹软键盘，直接显示。
+   * 兜底计时只防异常（没接实体键盘却始终等不到软键盘），不承担判断键盘来不来的职责。
+   */
+  private awaitKeyboardIfNeeded(): void {
+    if (this.isKeyboardVisible() || this.suggestKeyboardResizing || this.physicalKeyboardAttached) {
+      return
+    }
+    this.suggestAwaitingKeyboard = true
+    clearTimeout(this.suggestKeyboardWaitTimer)
+    this.suggestKeyboardWaitTimer = setTimeout(() => {
+      this.suggestKeyboardWaitTimer = -1
+      this.suggestAwaitingKeyboard = false
+    }, CloudThemeToken.loginSuggestKeyboardWaitMs)
+  }
+
+  private watchPhysicalKeyboard(): void {
+    this.refreshPhysicalKeyboard()
+    this.inputDeviceListener = (_info: inputDevice.DeviceListener) => {
+      this.refreshPhysicalKeyboard()
+    }
+    try {
+      inputDevice.on('change', this.inputDeviceListener)
+    } catch (err) {
+      AppLogger.warn('LoginPage', `watch input device change failed: ${(err as Error)?.message ?? err}`)
+    }
+  }
+
+  private refreshPhysicalKeyboard(): void {
+    inputDevice.getDeviceList().then((ids: number[]) => {
+      this.physicalKeyboardAttached = ids.some((id: number) => isPhysicalKeyboard(id))
+    }).catch((err: BusinessError) => {
+      AppLogger.warn('LoginPage', `list input devices failed: ${err.code}, ${err.message}`)
+    })
+  }
+
+  /**
+   * 兜底：气泡被系统自己关掉（不走 onWillDismiss）而这边仍要显示时，show 一直是 true，不会自己重开。
+   * 先让 show 落到 false 并至少渲染一帧，下一帧再放开，造出一次从关到开；次数有上限，防止反复开关。
+   * 期间若正好赶上键盘缩放，会继续等到动画结束才放开。
+   */
+  private onSuggestPopupStateChange(field: string, visible: boolean): void {
+    if (visible || this.suggestReopening || !this.isSuggestShownFor(field) ||
+      this.suggestReopenBudget <= CloudThemeToken.zero) {
+      return
+    }
+    this.suggestReopenBudget--
+    this.suggestReopening = true
+    const uiContext = this.getUIContext()
+    uiContext.postFrameCallback(new NextFrameCallback(() => {
+      uiContext.postFrameCallback(new NextFrameCallback(() => {
+        this.suggestReopening = false
+      }))
+    }))
+  }
+
+  private onSuggestBlur(field: string): void {
+    if (this.suggestField === field) {
+      this.suggestField = SUGGEST_NONE
+    }
+  }
+
+  private resetSuggest(): void {
+    this.suggestDismissed = false
+    this.suggestActive = SUGGEST_NO_ACTIVE
+    this.suggestReopenBudget = SUGGEST_REOPEN_LIMIT
+  }
+
+  private dismissSuggest(): void {
+    if (this.suggestField !== SUGGEST_NONE && !this.suggestDismissed) {
+      this.suggestDismissed = true
+      this.suggestActive = SUGGEST_NO_ACTIVE
+    }
+  }
+
+  private siteSuggestions(): LoginHistoryEntry[] {
+    return LoginHistoryRules.matchSites(this.history, this.address)
+  }
+
+  private userSuggestions(): string[] {
+    const site = LoginHistoryRules.findSite(this.history, this.protocol + this.address)
+    return site ? LoginHistoryRules.matchUsernames(site.usernames, this.username) : []
+  }
+
+  // 只认当前步骤里那个输入框：步骤切换时旧输入框被销毁，未必来得及回调 onBlur
+  private suggestCount(): number {
+    if (this.suggestField === SUGGEST_SITE && !this.websiteInvalid) {
+      return this.siteSuggestions().length
+    }
+    if (this.suggestField === SUGGEST_USER && this.websiteInvalid && !this.needs2FA) {
+      return this.userSuggestions().length
+    }
+    return CloudThemeToken.zero
+  }
+
+  private isSuggestVisible(): boolean {
+    const minHeight = CloudThemeToken.loginSuggestHeaderHeight + CloudThemeToken.loginSuggestItemHeight +
+      (CloudThemeToken.loginSuggestPadding + CloudThemeToken.lineWidth) * DOUBLE
+    return !this.suggestDismissed && !this.suggestKeyboardResizing && !this.suggestAwaitingKeyboard &&
+      !this.suggestReopening && this.suggestCount() > CloudThemeToken.zero &&
+      this.suggestMaxHeight() >= minHeight
+  }
+
+  private isSuggestShownFor(field: string): boolean {
+    return this.suggestField === field && this.isSuggestVisible()
+  }
+
+  private suggestAnchor(): SuggestAnchor {
+    return this.suggestField === SUGGEST_USER ? this.userAnchor : this.siteAnchor
+  }
+
+  private suggestPanelTop(): number {
+    const anchor = this.suggestAnchor()
+    return anchor.y - this.bodyAnchor.y + anchor.height + CloudThemeToken.loginSuggestGap
+  }
+
+  // 往下最多铺到页面底部留一道间隙。软键盘弹出时页面已缩到键盘上方，但缩后的高度要晚一帧才量到，
+  // 跟底部区域显隐一样按「未弹键盘时的总高 − 键盘高」推算
+  private suggestMaxHeight(): number {
+    const bodyHeight = this.isKeyboardVisible() ?
+      Math.min(this.bodyAnchor.height, this.loginBodyHeight - this.keyHeight) : this.bodyAnchor.height
+    const available = bodyHeight - this.suggestPanelTop() - CloudThemeToken.spacingSection
+    const preferred = CloudThemeToken.loginSuggestHeaderHeight +
+      CloudThemeToken.loginSuggestItemHeight * CloudThemeToken.loginSuggestMaxVisibleRows +
+      (CloudThemeToken.loginSuggestPadding + CloudThemeToken.lineWidth) * DOUBLE
+    return Math.min(available, preferred)
+  }
+
+  private suggestQuery(): string {
+    if (this.suggestField === SUGGEST_USER) {
+      return this.username.trim()
+    }
+    return LoginHistoryRules.hostOf(LoginHistoryRules.normalizeUrl(this.address))
+  }
+
+  private suggestItems(): LoginSuggestItem[] {
+    if (this.suggestField === SUGGEST_USER) {
+      const siteUrl = this.protocol + this.address
+      return this.userSuggestions().map((name: string) => {
+        const item = new LoginSuggestItem()
+        item.key = name
+        item.title = name
+        item.account = this.savedAccounts.find((account: DbUserInfo) =>
+          LoginHistoryRules.isSameUrl(account.url, siteUrl) && LoginHistoryRules.isSameUsername(account.username, name))
+        // 昵称和「已保存账号」列表一样用来认人；与用户名相同就不重复显示
+        const nickname = item.account?.userinfo?.nickname ?? ''
+        item.subtitle = nickname.length > 0 && nickname !== name ? nickname : ''
+        return item
+      })
+    }
+    return this.siteSuggestions().map((site: LoginHistoryEntry) => {
+      const item = new LoginSuggestItem()
+      item.key = site.url
+      item.title = LoginHistoryRules.hostOf(site.url)
+      // 默认是 https，只给 http 站点标出来，免得选中后协议悄悄变了
+      item.tag = site.url.toLowerCase().startsWith(Constant.PROTOCOL_HTTP_SCHEME) ? 'HTTP' : ''
+      item.subtitle = this.siteSuggestSubtitle(site)
+      return item
+    })
+  }
+
+  private siteSuggestSubtitle(site: LoginHistoryEntry): string {
+    const count = site.usernames.length
+    if (count === CloudThemeToken.zero) {
+      return '还没在这里登录过'
+    }
+    return count === SINGLE_ACCOUNT ? site.usernames[0] : `${site.usernames[0]} 等 ${count} 个账号`
+  }
+
+  private pickSuggestion(index: number): void {
+    this.suggestDismissed = true
+    this.suggestActive = SUGGEST_NO_ACTIVE
+    if (this.suggestField === SUGGEST_USER) {
+      const names = this.userSuggestions()
+      if (index < names.length) {
+        this.username = names[index]
+        this.focusInput(this.passwordInputId)
+      }
+      return
+    }
+    const sites = this.siteSuggestions()
+    if (index >= sites.length) {
+      return
+    }
+    // 选站点 = 填网址 + 直接校验站点；校验通过后带出在那里最近用的用户名，焦点落到密码框
+    this.applyStoredUrl(sites[index].url)
+    this.username = ''
+    this.password = ''
+    this.submitLoginStep()
+  }
+
+  // 进入账号步时带出该站点最近用的用户名，手输网址和点候选都一样；已经有用户名（重登预填、扫码带的）不覆盖。
+  // 「添加账号」是要登另一个号，不带出，用户名框里仍可从候选选
+  private prefillRecentUsername(): void {
+    if (this.username.length > 0 || this.routeParam?.isAdd) {
+      return
+    }
+    const site = LoginHistoryRules.findSite(this.history, this.protocol + this.address)
+    if (site && site.usernames.length > 0) {
+      this.username = site.usernames[0]
+    }
+  }
+
+  private removeSuggestion(index: number): void {
+    if (this.suggestField === SUGGEST_USER) {
+      const names = this.userSuggestions()
+      if (index < names.length) {
+        LoginHistoryStore.removeUsername(this.protocol + this.address, names[index])
+      }
+    } else {
+      const sites = this.siteSuggestions()
+      if (index < sites.length) {
+        LoginHistoryStore.removeSite(sites[index].url)
+      }
+    }
+    this.history = LoginHistoryStore.list()
+    this.suggestActive = SUGGEST_NO_ACTIVE
+  }
+
+  // 外接键盘：↑↓ 在候选里移动、Esc 收起；回车仍走 onSubmit（有选中行时选它）。
+  // 用 onKeyPreIme 是为了赶在输入法之前拿到按键，返回 true 表示已消费
+  private handleSuggestKey(event: KeyEvent): boolean {
+    if (event.type !== KeyType.Down || !this.isSuggestVisible()) {
+      return false
+    }
+    const count = this.suggestCount()
+    switch (event.keyCode) {
+      case KeyCode.KEYCODE_DPAD_DOWN:
+        this.suggestActive = (this.suggestActive + SUGGEST_STEP) % count
+        return true
+      case KeyCode.KEYCODE_DPAD_UP:
+        this.suggestActive = this.suggestActive <= CloudThemeToken.zero ? count - SUGGEST_STEP :
+          this.suggestActive - SUGGEST_STEP
+        return true
+      case KeyCode.KEYCODE_ESCAPE:
+        this.dismissSuggest()
+        return true
+      default:
+        return false
+    }
   }
 
   private continueLoginStep(): void {
@@ -1362,7 +2025,7 @@ export struct LoginPage {
     }
     (hostContext as common.UIAbilityContext).startAbility({
       action: 'ohos.want.action.viewData',
-      uri: Constant.PRIVACY_POLICY_URL,
+      uri: PrivacyConsentStore.policyUrl(),
       entities: ['entity.system.browsable']
     }).catch((err: BusinessError) => {
       AppLogger.error('LoginPage', `open privacy policy failed: ${err.code}, ${err.message}`)

@@ -1,11 +1,16 @@
-import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, Configuration, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { deviceInfo } from '@kit.BasicServicesKit';
+import { deviceInfo, SuppressWarnings, SuppressWarningsType } from '@kit.BasicServicesKit';
 import { window } from '@kit.ArkUI';
+import { resourceManager } from '@kit.LocalizationKit';
 import Constant from '../model/Constant';
+import { CloudThemeToken } from '../model/CloudTheme';
+import { WindowMover } from '../utils/WindowMover';
 import UserDatabase from '../model/UserDatabase';
 import TransferDatabase from '../model/TransferDatabase';
 import UserPreferences from '../model/UserPreferences';
+import { AppSettings } from '../model/AppSettings';
+import { FileIcons } from '../utils/FileIcons';
 import { AvatarUtil } from '../utils/AvatarUtil';
 import { AppLockUtil } from '../utils/AppLockUtil';
 import { AppBoot } from '../utils/AppBoot';
@@ -93,9 +98,9 @@ export default class MainAbility extends UIAbility {
     // 首帧前只做必须项：主题（避免暗色模式闪白）与沉浸式系统栏（不 await，IPC 与首帧并行）
     StorageMigration.migrate(this.context)
     UserPreferences.init(this.context, Constant.USER_PREFERENCES)
-    const themeMode = this.applySavedThemeMode()
+    this.applySavedThemeMode()
     if (windowClass) {
-      this.applyImmersiveSystemBars(windowClass, themeMode)
+      this.applyImmersiveSystemBars(windowClass, AppSettings.isDarkEffective(this.context))
     }
     AppStorage.setOrCreate(Constant.APP_VERSION, VERSION_NAME)
     perfMark('preLoadContent')
@@ -107,6 +112,9 @@ export default class MainAbility extends UIAbility {
         return;
       }
       hilog.info(0x0000, 'testTag', 'Succeeded in loading the content.');
+      // 窗口装饰与颜色设置必须在 loadContent 生效之后（否则抛 "window state abnormal"）
+      this.applyTwoInOneDecor()
+      this.applyWindowChromeColor()
     });
     perfMark('loadContent dispatched')
 
@@ -202,6 +210,7 @@ export default class MainAbility extends UIAbility {
     AppLockUtil.syncLockPresentation();
     const tick = AppStorage.get<number>(Constant.APP_FOREGROUND_TICK) ?? 0;
     AppStorage.setOrCreate(Constant.APP_FOREGROUND_TICK, tick + 1);
+    AppStorage.setOrCreate(Constant.APP_IN_FOREGROUND, true);
     AppLogger.info('MainAbility', `foreground, tick=${tick + 1}`);
     hilog.info(0x0000, 'testTag', '%{public}s', 'Ability onForeground');
   }
@@ -209,6 +218,7 @@ export default class MainAbility extends UIAbility {
   onBackground(): void {
     // Ability has back to background
     AppLockUtil.resetSession();
+    AppStorage.setOrCreate(Constant.APP_IN_FOREGROUND, false);
     // 退后台是"再不写就没机会了"的时刻，攒着的变更现在推出去
     CloudSyncScheduler.flush('background');
     AppLogger.info('MainAbility', 'background');
@@ -254,19 +264,111 @@ export default class MainAbility extends UIAbility {
     }
   }
 
-  private async applyImmersiveSystemBars(windowClass: window.Window, themeMode: string): Promise<void> {
-    const useLightIcon = themeMode === Constant.APP_THEME_DARK
+  /**
+   * 2in1：把系统标题栏（窗口容器）和窗口底色都设为应用背景色，与侧栏、内容区同色一体。
+   * 不设的话标题栏是系统中性灰，跟应用的偏蓝背景色明显拼接。
+   * 必须在 loadContent 生效后调用（早于此会抛 "window state abnormal"）；
+   * 容器色需权限 ohos.permission.SET_WINDOW_TRANSPARENT（normal/system_grant）。
+   * 颜色读 cloud_background 资源，跟随当前深浅色；切换主题时由 onConfigurationUpdate 重设。
+   */
+  @SuppressWarnings({ rules: [SuppressWarningsType.COMPATIBILITY] })
+  private applyWindowChromeColor(isDark?: boolean): void {
+    if (deviceInfo.deviceType !== '2in1') {
+      return
+    }
     try {
-      if (deviceInfo.deviceType === '2in1') {
-        // 2in1 上隐藏窗口装饰条，由应用自绘控制
+      const win = this.windowStage?.getMainWindowSync()
+      if (!win) {
+        return
+      }
+      // 应用用 setColorMode 自己决定深浅色，Ability 的 resourceManager 不跟着变（实测深色下仍解析出浅色），
+      // 故按实际生效的深浅色构造指定深浅色的 resourceManager 再取色
+      const rm = this.context.resourceManager
+      const cfg = rm.getOverrideConfiguration()
+      cfg.colorMode = (isDark ?? AppSettings.isDarkEffective(this.context))
+        ? resourceManager.ColorMode.DARK : resourceManager.ColorMode.LIGHT
+      // getColorSync(Resource) 已废弃，改用资源 id 的重载
+      const argb = rm.getOverrideResourceManager(cfg).getColorSync($r('app.color.cloud_background').id)
+      const color = '#' + (argb >>> 0).toString(16).padStart(8, '0').toUpperCase()
+      win.setWindowBackgroundColor(color)
+      win.setWindowContainerColor(color, color)
+      hilog.info(0x0000, 'testTag', 'window chrome color %{public}s', color)
+    } catch (err) {
+      hilog.warn(0x0000, 'testTag', 'set window chrome color failed. Cause: %{public}s',
+        (err as Error)?.message ?? '')
+    }
+  }
+
+  /**
+   * 2in1：隐藏系统标题栏，由应用顶部自绘（侧栏顶行放图标/名称/折叠键），窗口三键浮在右上角。
+   * 必须在 loadContent 生效后调用——此前放在 loadContent 之前，每次都抛 "window state abnormal"。
+   */
+  @SuppressWarnings({ rules: [SuppressWarningsType.COMPATIBILITY] })
+  private applyTwoInOneDecor(): void {
+    if (deviceInfo.deviceType !== '2in1') {
+      return
+    }
+    try {
+      const win = this.windowStage?.getMainWindowSync()
+      if (!win) {
+        return
+      }
+      win.setWindowDecorVisible(false)
+      WindowMover.attach(win)
+      // 系统三键也隐藏，改由应用自绘（WindowControls），与标题栏按钮同一套样式与光感；
+      // 隐藏失败则保留系统三键，按其实际矩形让位
+      try {
+        win.setWindowTitleButtonVisible(false, false, false)
+        AppStorage.setOrCreate(Constant.TITLE_BUTTON_INSET_END, CloudThemeToken.windowControlsInset)
+        AppStorage.setOrCreate(Constant.WINDOW_CONTROLS_CUSTOM, true)
+        return
+      } catch (err) {
+        hilog.warn(0x0000, 'testTag', 'hide title buttons failed. Cause: %{public}s', (err as Error)?.message ?? '')
+      }
+      // 三键区高度与内容顶部标题行同高（HDS 标题栏按钮居中基准），三键与标题行按钮垂直居中对齐
+      win.setWindowDecorHeight(CloudThemeToken.titleRowHeight)
+      const publish = (rect: window.TitleButtonRect) => {
+        const inset = rect.width > 0 ? rect.width + rect.right : 0
+        AppStorage.setOrCreate(Constant.TITLE_BUTTON_INSET_END, inset)
+        hilog.info(0x0000, 'testTag', 'title button rect right=%{public}d top=%{public}d w=%{public}d h=%{public}d',
+          rect.right, rect.top, rect.width, rect.height)
+      }
+      // 刚隐藏时布局未完成，同步查询返回全 0；以变化回调为准，再补一次延迟查询兜底
+      win.on('windowTitleButtonRectChange', publish)
+      publish(win.getTitleButtonRect())
+      setTimeout(() => {
         try {
-          windowClass.setWindowDecorVisible(false)
-          windowClass.setWindowDecorHeight(64)
-        } catch (err) {
-          hilog.warn(0x0000, 'testTag', 'setWindowDecor failed. Cause: %{public}s',
-            (err as Error)?.message ?? '')
+          publish(win.getTitleButtonRect())
+        } catch (e) {
+          hilog.warn(0x0000, 'testTag', 'query title button rect failed')
         }
-      } else {
+      }, 500)
+    } catch (err) {
+      hilog.warn(0x0000, 'testTag', 'hide window decor failed. Cause: %{public}s', (err as Error)?.message ?? '')
+    }
+  }
+
+  onConfigurationUpdate(newConfig: Configuration): void {
+    // 应用内切换深浅色走 context.setColorMode，跟随系统时系统切换也会回调到这里：
+    // 标题栏底色与状态栏图标深浅都要跟着换
+    // 跟随系统时以回调带来的 newConfig.colorMode 为准（context.config 此刻可能还是旧值）
+    const isDark = AppSettings.isDarkFor(newConfig.colorMode)
+    this.applyWindowChromeColor(isDark)
+    try {
+      const win = this.windowStage?.getMainWindowSync()
+      if (win) {
+        this.applyImmersiveSystemBars(win, isDark)
+      }
+    } catch (err) {
+      hilog.warn(0x0000, 'testTag', 'refresh system bars failed. Cause: %{public}s', (err as Error)?.message ?? '')
+    }
+  }
+
+  private async applyImmersiveSystemBars(windowClass: window.Window, isDark: boolean): Promise<void> {
+    const useLightIcon = isDark
+    try {
+      // 2in1 隐藏标题栏必须在 loadContent 之后，见 applyTwoInOneDecor；这里只处理非 2in1
+      if (deviceInfo.deviceType !== '2in1') {
         windowClass.setWindowLayoutFullScreen(true)
       }
       await windowClass.setWindowSystemBarProperties({
@@ -285,23 +387,10 @@ export default class MainAbility extends UIAbility {
     }
   }
 
-  private getSavedThemeMode(): string {
-    return UserPreferences.getSync(
-      Constant.USER_PREFERENCES,
-      Constant.APP_THEME_MODE,
-      Constant.APP_THEME_LIGHT
-    ) as string
-  }
-
   applySavedThemeMode(): string {
-    const themeMode = this.getSavedThemeMode()
-    try {
-      this.context.setColorMode(themeMode === Constant.APP_THEME_DARK
-        ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK
-        : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT)
-    } catch (err) {
-      hilog.error(0x0000, 'testTag', 'Failed to apply theme mode. Cause: %{public}s', JSON.stringify(err) ?? '');
-    }
+    const themeMode = AppSettings.getThemeMode()
+    AppSettings.applyTheme(this.context, themeMode)
+    FileIcons.mirrorTheme()
     return themeMode
   }
 }

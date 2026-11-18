@@ -2,13 +2,25 @@ export const init: (baseUrl: string) => Promise<string>;
 export const getApiVersionInfo: () => Promise<string[]>;
 export const restoreSession: (baseUrl: string, accessToken: string, refreshToken: string, isV3: boolean) => void;
 export const takeRefreshedSession: () => string[];
+/** 登出/删凭据：丢弃存着的 v4 refresh token、未取走的续期结果和当前客户端的 token。 */
+export const clearSession: () => void;
 export const getSiteConfig: () => Promise<string>;
 export const login: (username: string, password: string) => Promise<string[]>;
 export const login2fa: (code: string) => Promise<string[]>;
 export const loginWithRefreshToken: (baseUrl: string, refreshToken: string) => Promise<string[]>;
 export const getUserStorage: () => Promise<string>;
-export const getUserSetting: () => Promise<string>;
 export const getUserAvatar: (userId: string) => Promise<Uint8Array>;
+/** v4 账号设置的扁平 JSON（AccountSettings）；v3 返回 {"supported":false,...} */
+export const getAccountSettings: () => Promise<string>;
+export const updateNickname: (nick: string) => Promise<void>;
+export const changePassword: (current: string, next: string) => Promise<void>;
+/** 返回 TOTP secret，服务端 10 分钟内有效 */
+export const initTwoFactor: () => Promise<string>;
+export const setTwoFactor: (enabled: boolean, code: string) => Promise<void>;
+/** base64Data 为图片原始字节的 base64 */
+export const uploadAvatar: (base64Data: string, contentType: string) => Promise<void>;
+export const resetAvatar: () => Promise<void>;
+export const deletePasskey: (id: string) => Promise<void>;
 export const getDirectory: (path: string) => Promise<string>;
 export const getObjectDetail: (id: string, isFolder: boolean) => Promise<string>;
 export const deleteObjects: (items: string[], dirs: string[]) => Promise<void>;
@@ -38,15 +50,17 @@ export const uploadLocalFileChunkWithProgress: (localPath: string, sessionId: st
 export const uploadLocalFileChunkToUrl: (localPath: string, uploadUrl: string, credential: string, index: number, offset: number, length: number) => Promise<number>;
 export const uploadLocalFileChunkToUrlWithProgress: (localPath: string, uploadUrl: string, credential: string, index: number, offset: number, length: number, progress: (uploaded: number) => void) => Promise<number>;
 export const aria2Downloading: () => Promise<string>;
-export const aria2Finished: (page: number) => Promise<string>;
+export const aria2Finished: () => Promise<string>;
 export const aria2CreateTask: (dst: string, urls: string[]) => Promise<void>;
 export const aria2CancelTask: (gid: string) => Promise<void>;
 export const aria2DeleteTask: (gid: string) => Promise<void>;
 export const aria2CanDeleteFinished: () => Promise<boolean>;
-export const getUserTasks: (page: number) => Promise<string>;
+export const getUserTasks: () => Promise<string>;
+export const getRecentUserTasks: () => Promise<string>;
 export const getThumb: (id: string) => Promise<string>;
 export const createShareLink: (path: string, expireDays: number, password: string) => Promise<string>;
 export const listShareLinks: () => Promise<string>;
 export const deleteShareLink: (shareId: string) => Promise<void>;
-export const createArchive: (srcPaths: string[], dstPath: string) => Promise<string>;
-export const extractArchive: (srcPaths: string[], dstPath: string) => Promise<string>;
+export const archiveSupported: () => Promise<boolean>;
+export const createArchive: (ids: string[], isDirs: boolean[], dstFolder: string, name: string) => Promise<string>;
+export const extractArchive: (srcPath: string, dstFolder: string, encoding: string, password: string) => Promise<string>;

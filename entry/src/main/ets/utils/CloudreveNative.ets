@@ -1,8 +1,10 @@
 import {
-  init, getApiVersionInfo, restoreSession,
+  init, getApiVersionInfo, restoreSession, clearSession,
   getSiteConfig, login, login2fa, loginWithRefreshToken,
-  getUserStorage, getUserSetting,
+  getUserStorage,
   getUserAvatar,
+  getAccountSettings, updateNickname, changePassword, initTwoFactor, setTwoFactor,
+  uploadAvatar, resetAvatar, deletePasskey,
   getDirectory, getObjectDetail,
   deleteObjects, deleteObjectLockAware, unlockFiles,
   deleteObjectsBatch, transferObjectsBatch,
@@ -14,10 +16,10 @@ import {
   uploadLocalFileChunkToUrl, uploadLocalFileChunkToUrlWithProgress,
   aria2Downloading, aria2Finished,
   aria2CreateTask, aria2DeleteTask, aria2CancelTask, aria2CanDeleteFinished,
-  getUserTasks,
+  getUserTasks, getRecentUserTasks,
   getThumb,
   createShareLink, listShareLinks, deleteShareLink,
-  createArchive, extractArchive
+  archiveSupported, createArchive, extractArchive
 } from 'libcloudreve.so';
 import { HttpCallback } from '../model/net/ApiTypes';
 import { ApiErrorUtil } from './ApiErrorUtil';
@@ -70,6 +72,11 @@ export function nativeRestoreSession(url: string, accessToken: string, refreshTo
   restoreSession(url, accessToken, refreshToken, isV3);
 }
 
+/** 登出/删凭据前调用：清掉 native 侧留着的 refresh token 与当前客户端 token，避免被后续续期轮换。 */
+export function nativeClearSession(): void {
+  clearSession();
+}
+
 export function nativeGetSiteConfig<T>(callback?: HttpCallback<T>): void {
   wrapJson(getSiteConfig(), callback);
 }
@@ -101,12 +108,53 @@ export function nativeGetUserStorage<T>(callback?: HttpCallback<T>): void {
   wrapJson(getUserStorage(), callback);
 }
 
-export function nativeGetUserSetting<T>(callback?: HttpCallback<T>): void {
-  wrapJson(getUserSetting(), callback);
-}
-
 export function nativeGetUserAvatar(userId: string, callback?: HttpCallback<Uint8Array>): void {
   wrap(getUserAvatar(userId), callback);
+}
+
+function wrapVoid(promise: Promise<void>, callback?: HttpCallback<null>): void {
+  if (callback?.onStart) { callback.onStart(); }
+  promise
+    .then(() => {
+      syncSession();
+      callback?.onSuccess(null);
+    })
+    .catch((err: Error) => {
+      syncSession();
+      callback?.onFailure(ApiErrorUtil.translate(err.message ?? String(err)));
+    });
+}
+
+export function nativeGetAccountSettings<T>(callback?: HttpCallback<T>): void {
+  wrapJson(getAccountSettings(), callback);
+}
+
+export function nativeUpdateNickname(nick: string, callback?: HttpCallback<null>): void {
+  wrapVoid(updateNickname(nick), callback);
+}
+
+export function nativeChangePassword(current: string, next: string, callback?: HttpCallback<null>): void {
+  wrapVoid(changePassword(current, next), callback);
+}
+
+export function nativeInitTwoFactor(callback?: HttpCallback<string>): void {
+  wrap(initTwoFactor(), callback);
+}
+
+export function nativeSetTwoFactor(enabled: boolean, code: string, callback?: HttpCallback<null>): void {
+  wrapVoid(setTwoFactor(enabled, code), callback);
+}
+
+export function nativeUploadAvatar(base64Data: string, contentType: string, callback?: HttpCallback<null>): void {
+  wrapVoid(uploadAvatar(base64Data, contentType), callback);
+}
+
+export function nativeResetAvatar(callback?: HttpCallback<null>): void {
+  wrapVoid(resetAvatar(), callback);
+}
+
+export function nativeDeletePasskey(id: string, callback?: HttpCallback<null>): void {
+  wrapVoid(deletePasskey(id), callback);
 }
 
 export function nativeGetDirectory<T>(path: string, callback?: HttpCallback<T>): void {
@@ -303,8 +351,8 @@ export function nativeAria2Downloading<T>(callback?: HttpCallback<T>): void {
   wrapJson(aria2Downloading(), callback);
 }
 
-export function nativeAria2Finished<T>(page: number, callback?: HttpCallback<T>): void {
-  wrapJson(aria2Finished(page), callback);
+export function nativeAria2Finished<T>(callback?: HttpCallback<T>): void {
+  wrapJson(aria2Finished(), callback);
 }
 
 export function nativeAria2CreateTask(dst: string, urls: string[], callback?: HttpCallback<null>): void {
@@ -335,8 +383,12 @@ export function nativeAria2CanDeleteFinished(callback?: HttpCallback<boolean>): 
     .catch((err: Error) => callback?.onFailure(err.message ?? String(err)));
 }
 
-export function nativeGetUserTasks<T>(page: number, callback?: HttpCallback<T>): void {
-  wrapJson(getUserTasks(page), callback);
+export function nativeGetUserTasks<T>(callback?: HttpCallback<T>): void {
+  wrapJson(getUserTasks(), callback);
+}
+
+export function nativeGetRecentUserTasks<T>(callback?: HttpCallback<T>): void {
+  wrapJson(getRecentUserTasks(), callback);
 }
 
 export function nativeGetThumb(id: string, callback?: HttpCallback<string>): void {
@@ -361,10 +413,16 @@ export function nativeDeleteShareLink(shareId: string, callback?: HttpCallback<n
     .catch((err: Error) => callback?.onFailure(err.message ?? String(err)));
 }
 
-export function nativeCreateArchive(srcPaths: string[], dstPath: string, callback?: HttpCallback<string>): void {
-  wrap(createArchive(srcPaths, dstPath), callback);
+export function nativeArchiveSupported(callback?: HttpCallback<boolean>): void {
+  wrap(archiveSupported(), callback);
 }
 
-export function nativeExtractArchive(srcPaths: string[], dstPath: string, callback?: HttpCallback<string>): void {
-  wrap(extractArchive(srcPaths, dstPath), callback);
+export function nativeCreateArchive(ids: string[], isDirs: boolean[], dstFolder: string, name: string,
+  callback?: HttpCallback<string>): void {
+  wrap(createArchive(ids, isDirs, dstFolder, name), callback);
+}
+
+export function nativeExtractArchive(srcPath: string, dstFolder: string, encoding: string, password: string,
+  callback?: HttpCallback<string>): void {
+  wrap(extractArchive(srcPath, dstFolder, encoding, password), callback);
 }

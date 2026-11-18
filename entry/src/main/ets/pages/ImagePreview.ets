@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import Constant from "../model/Constant";
 import { image } from "@kit.ImageKit";
 import { CloudApi } from "../model/net/CloudApi";
@@ -10,6 +11,7 @@ import { uniformTypeDescriptor } from "@kit.ArkData";
 import { common } from "@kit.AbilityKit";
 import { HdsNavigation, HdsNavigationTitleMode, hdsMaterial } from "@kit.UIDesignKit";
 import { CloudThemeToken } from "../model/CloudTheme";
+import { CloudMaterial } from "../model/CloudMaterial";
 import { FileSystemUtil } from "../utils/FileSystemUtil";
 import { CloudRouter } from "../utils/CloudRouter";
 import AppLogger from "../utils/AppLogger";
@@ -25,6 +27,8 @@ export struct ImagePreviewPage {
   routeParam?: ImagePreview
   @StorageProp(Constant.SYSTEM_TOP_RECT_HEIGHT) sysTopRectHeight: number = 0
   @StorageProp(Constant.NAV_BOTTOM_RECT_HEIGHT) bottomRectHeight: number = 0;
+  // 2in1 隐藏系统标题栏后窗口三键浮在右上角，标题栏右侧给它让位；其它设备为 0
+  @StorageProp(Constant.TITLE_BUTTON_INSET_END) titleButtonInsetEnd: number = 0
   @StorageProp(Constant.WINDOW_WIDTH_VP) windowWidthVp: number = 0;
   @State isLoading: boolean = true;
   @State currentIndex: number = 0
@@ -222,12 +226,12 @@ export struct ImagePreviewPage {
         })
         .width('100%')
         .height('100%')
-        .backgroundColor(CloudThemeToken.previewBackground)
+        .backgroundColor(CloudThemeToken.background)
 
         this.navArrows()
       }
       .width('100%')
-      .backgroundColor(CloudThemeToken.previewBackground)
+      .backgroundColor(CloudThemeToken.background)
       .layoutWeight(1)
 
       this.previewCounter()
@@ -239,7 +243,7 @@ export struct ImagePreviewPage {
           })
       }
       .width('100%')
-      .backgroundColor(CloudThemeToken.previewBackground)
+      .backgroundColor(CloudThemeToken.background)
       .alignItems(HorizontalAlign.Center)
       .padding({
         top: CloudThemeToken.imagePreviewSaveTopPadding,
@@ -280,20 +284,22 @@ export struct ImagePreviewPage {
           enableScrollEffect: false
         },
         originalStyle: {
+          // 预览页跟随主题（亮色浅底、暗色深底），标题与按钮配色同文件页，窗口三键自然一致
           backgroundStyle: {
-            backgroundColor: CloudThemeToken.previewTitleBarBackground
+            backgroundColor: CloudThemeToken.background
           },
           contentStyle: {
             titleStyle: {
-              mainTitleColor: CloudThemeToken.onPrimary
+              mainTitleColor: CloudThemeToken.textPrimary
             },
+            // 置透明露出 HDS 标题栏材质（效果随设备档位由系统自适应）；<26 实色
             backIconStyle: {
-              backgroundColor: CloudThemeToken.videoPreviewControlBackground,
-              iconColor: CloudThemeToken.onPrimary
+              backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.surfaceSubtle),
+              iconColor: CloudThemeToken.textPrimary
             },
             menuStyle: {
-              backgroundColor: CloudThemeToken.videoPreviewControlBackground,
-              iconColor: CloudThemeToken.onPrimary
+              backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.surfaceSubtle),
+              iconColor: CloudThemeToken.textPrimary
             }
           }
         },
@@ -302,10 +308,14 @@ export struct ImagePreviewPage {
           materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE
         }
       },
+      padding: {
+        end: this.titleButtonInsetEnd > 0 ?
+          LengthMetrics.vp(this.titleButtonInsetEnd + CloudThemeToken.spacingCard) : undefined
+      },
       avoidLayoutSafeArea: true,
       enableComponentSafeArea: false
     })
-    .backgroundColor(CloudThemeToken.previewBackground)
+    .backgroundColor(CloudThemeToken.background)
   }
 
   @Builder previewCounter() {
@@ -314,20 +324,20 @@ export struct ImagePreviewPage {
         Text(this.getPreviewCounterText())
           .fontSize(CloudThemeToken.imagePreviewCounterTextSize)
           .fontWeight(FontWeight.Medium)
-          .fontColor(CloudThemeToken.onPrimary)
+          .fontColor(CloudThemeToken.textSecondary)
           .height(CloudThemeToken.imagePreviewCounterHeight)
           .padding({
             left: CloudThemeToken.spacingPanel,
             right: CloudThemeToken.spacingPanel
           })
           .borderRadius(CloudThemeToken.controlRadiusRoundMd)
-          .backgroundColor(CloudThemeToken.imagePreviewCounterBackground)
+          .backgroundColor(CloudThemeToken.surfaceSubtle)
       }
       .width('100%')
       .height(CloudThemeToken.imagePreviewCounterAreaHeight)
       .justifyContent(FlexAlign.Center)
       .alignItems(VerticalAlign.Center)
-      .backgroundColor(CloudThemeToken.previewBackground)
+      .backgroundColor(CloudThemeToken.background)
     }
   }
 
@@ -345,17 +355,24 @@ export struct ImagePreviewPage {
     }
   }
 
+  // 宽屏翻页圆钮：内容区、不在沉浸光感生效范围，用与文件页上传 FAB 同款磨砂（淡染 + 强背景模糊 + 光边 + 投影），
+  // 图标跟随主题（预览页底色已跟随主题，白箭头深玻璃在亮色浅底上会看不见）
   @Builder navArrowButton(isNext: boolean) {
-    Button({ type: ButtonType.Circle, stateEffect: false }) {
+    Stack() {
       SymbolGlyph(isNext ? $r('sys.symbol.chevron_right') : $r('sys.symbol.chevron_left'))
         .fontSize(CloudThemeToken.imagePreviewArrowIconSize)
-        .fontColor([CloudThemeToken.onPrimary])
+        .fontColor([CloudThemeToken.textPrimary])
         .fontWeight(FontWeight.Medium)
     }
     .width(CloudThemeToken.imagePreviewArrowButtonSize)
     .height(CloudThemeToken.imagePreviewArrowButtonSize)
-    .backgroundColor(CloudThemeToken.videoPreviewControlBackground)
-    .backgroundBlurStyle(BlurStyle.BACKGROUND_THICK)
+    .borderRadius(CloudThemeToken.imagePreviewArrowButtonSize / CloudThemeToken.halfDivisor)
+    .clip(true)
+    .backgroundColor(CloudThemeToken.controlFrost)
+    .backdropBlur(CloudThemeToken.controlFrostBlur)
+    .border({ width: CloudThemeToken.controlRimWidth, color: CloudThemeToken.controlRim })
+    .shadow(ShadowStyle.OUTER_DEFAULT_SM)
+    .hoverEffect(HoverEffect.Highlight)
     .enabled(this.canNavigate(isNext))
     .opacity(this.canNavigate(isNext) ? 1 : 0.35)
     .onClick(() => {
@@ -413,7 +430,7 @@ export struct ImagePreviewPage {
     })
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
-    .backgroundColor(CloudThemeToken.previewBackground)
+    .backgroundColor(CloudThemeToken.background)
   }
 
   async saveImage() {

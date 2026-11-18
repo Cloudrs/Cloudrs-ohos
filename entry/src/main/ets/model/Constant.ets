@@ -22,6 +22,12 @@ class Constant {
 
   PRIVACY_POLICY_URL: string = 'https://agreement-drcn.hispace.dbankcloud.cn/index.html?lang=zh&agreementId=1579234134935491520'
 
+  /** 登录页隐私同意记录：存同意时的隐私政策版本号，存在 USER_PREFERENCES 下 */
+  PRIVACY_CONSENT_KEY: string = 'PrivacyLoginConsentVersion'
+
+  /** 读不到托管隐私政策版本时（本地 hdc 安装未接入托管）用的内置版本号 */
+  PRIVACY_POLICY_FALLBACK_VERSION: number = 1
+
   IMAGE_PREVIEW_MAX_DOWNLOAD_BYTES: number = 100 * 1024 * 1024
 
   // 文本预览走全量渲染，没有虚拟化的文本控件兜底，超过该大小不给入口
@@ -81,6 +87,9 @@ class Constant {
   MILLISECONDS_PER_SECOND: number = 1000
 
   ARIA2_MIN_UPDATE_INTERVAL_SECONDS: number = 3
+
+  // 离线下载 / 任务队列一次最多拉这么多条，须与 native 的 TASK_LIST_MAX_ITEMS 一致
+  TASK_LIST_MAX_ITEMS: number = 1000
 
   // Cloudreve v4 离线下载任务真正挂在下载器上的阶段，只有这个阶段服务端才接受取消
   ARIA2_PHASE_MONITOR: string = 'monitor'
@@ -167,6 +176,12 @@ class Constant {
   /** 本地续播记录表，整表一个 JSON 数组存在 USER_PREFERENCES 下 */
   VIDEO_PROGRESS_KEY: string = 'VideoPlayProgress'
 
+  /** 登录页的网址 / 用户名历史候选，整表一个 JSON 数组存在 USER_PREFERENCES 下 */
+  LOGIN_HISTORY_KEY: string = 'LoginHistory'
+
+  /** 扫码令牌登录拿不到用户名时的占位名：只用来区分账号记录，不能拿去登录，不进历史候选 */
+  SCAN_LOGIN_FALLBACK_USERNAME: string = 'scan-login'
+
   // 片头片尾各留这么大比例的"不记录区"：开头没看几眼的不记，接近看完的清掉。
   // 按比例而非绝对秒数，才能同时伺候十几秒的短片和几十分钟的长片
   VIDEO_PROGRESS_EDGE_RATIO: number = 0.05
@@ -195,14 +210,41 @@ class Constant {
   KEYBOARD_HEIGHT_VP: string = 'keyboardHeightVp'
 
   TAB_BAR_HEIGHT: string = 'tabBarHeight'
+  // 首页当前 Tab（TabId），供 Index 判断窗口三键左侧分隔线是否需要显示
+  HOME_TAB_INDEX: string = 'homeTabIndex'
 
   WINDOW_WIDTH_VP: string = 'windowWidthVp'
 
   WINDOW_HEIGHT_VP: string = 'windowHeightVp'
 
+  // 当前账号能否压缩 / 解压（ArchiveCapability 维护），false 时文件页不出现相关入口
+  ARCHIVE_ENABLED: string = 'archiveEnabled'
+
+  // 压缩 / 解压后台跟踪的浮条状态与「目标文件夹有变化」信号（ArchiveTaskTracker 写，文件页读）
+  ARCHIVE_BANNER_MODE: string = 'archiveBannerMode'
+  ARCHIVE_BANNER_TEXT: string = 'archiveBannerText'
+  ARCHIVE_REFRESH_PATH: string = 'archiveRefreshPath'
+  ARCHIVE_REFRESH_KIND: string = 'archiveRefreshKind'
+  ARCHIVE_REFRESH_TICK: string = 'archiveRefreshTick'
+  // 跨页跳转请求：首页切到指定 Tab、离线下载页切到指定分段；处理完复位为 -1
+  HOME_TAB_REQUEST: string = 'homeTabRequest'
+  ARIA2_SEGMENT_REQUEST: string = 'aria2SegmentRequest'
+  ARCHIVE_POLL_INTERVAL_MS: number = 3000
+  ARCHIVE_TRACK_TIMEOUT_MS: number = 600000
+  ARCHIVE_V3_MATCH_TIMEOUT_MS: number = 60000
+  ARCHIVE_BANNER_DONE_MS: number = 3000
+  ARCHIVE_BANNER_NOTICE_MS: number = 5000
+  ARIA2_TASK_QUEUE_SEGMENT: number = 1
+
   LAYOUT_MODE: string = 'layoutMode'
 
   SIDEBAR_VISIBLE: string = 'sidebarVisible'
+  // 2in1 隐藏标题栏后，右上角窗口三键区占用的宽度（vp，含距右边缘距离）；非 2in1 恒为 0
+  TITLE_BUTTON_INSET_END: string = 'titleButtonInsetEnd'
+  // 2in1 主窗口状态（window.WindowStatusType），自绘窗口三键据此切换最大化/还原、全屏时隐藏
+  WINDOW_STATUS: string = 'windowStatus'
+  // 2in1 系统三键已隐藏、改由应用自绘（WindowControls）
+  WINDOW_CONTROLS_CUSTOM: string = 'windowControlsCustom'
 
   CLOUD_BASE_URL: string = 'cloudBaseUrl'
 
@@ -224,13 +266,17 @@ class Constant {
 
   FILE_SEARCH_PAGE = 'FileSearchPage'
 
-  ABOUT_PAGE = 'AboutPage'
-
   CLOUD_SYNC_PAGE = 'CloudSyncPage'
 
   RESTORED_ACCOUNT_LOGIN_PAGE = 'RestoredAccountLoginPage'
 
   PHOTO_LOCAL_PREVIEW_PAGE = 'PhotoLocalPreviewPage'
+
+  SETTINGS_PAGE = 'SettingsPage'
+
+  ACCOUNT_SECURITY_PAGE = 'AccountSecurityPage'
+
+  PHOTO_BACKUP_PAGE = 'PhotoBackupPage'
 
   ACCESS_INTERCEPTOR = 'AccessInterceptor'
 
@@ -282,10 +328,16 @@ class Constant {
   APP_THEME_MODE: string = 'app_theme_mode';
   IMAGE_DRAGGABLE_ENABLED: string = 'image_draggable_enabled';
   IMAGE_AI_ANALYZER_ENABLED: string = 'image_ai_analyzer_enabled';
+  // 智感握姿开关：首选项 key 与 AppStorage 镜像 key 共用，相册页 @StorageProp 实时响应
+  SMART_GRIP_ENABLED: string = 'smart_grip_enabled';
+  // 文件图标主题（tile / page / line）：首选项 key 与 AppStorage 镜像 key 共用，切换后各处 @StorageProp 立即刷新
+  FILE_ICON_THEME: string = 'file_icon_theme';
 
   APP_THEME_LIGHT: string = 'light';
 
   APP_THEME_DARK: string = 'dark';
+
+  APP_THEME_SYSTEM: string = 'system';
 
   PRIVACY_SYSTEM_AUTH_ENABLED: string = 'privacy_system_auth_enabled';
 
@@ -294,6 +346,7 @@ class Constant {
   KNOCK_SHARE_PASSWORD_ENABLED: string = 'knock_share_password_enabled';
 
   APP_FOREGROUND_TICK: string = 'appForegroundTick';
+  APP_IN_FOREGROUND: string = 'appInForeground';
 
   APP_LOCKED: string = 'appLocked';
 

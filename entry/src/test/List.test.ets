@@ -9,6 +9,9 @@ import cloudSyncStageTest from './CloudSyncStage.test';
 import cloudSyncCoordinatorTest from './CloudSyncCoordinator.test';
 import cloudPurchaseRecordTest from './CloudPurchaseRecord.test';
 import cloudEntitlementPolicyTest from './CloudEntitlementPolicy.test';
+import settingsRulesTest from './SettingsRules.test';
+import loginHistoryRulesTest from './LoginHistoryRules.test';
+import archiveRulesTest from './ArchiveRules.test';
 
 export default function testsuite() {
   localUnitTest();
@@ -22,4 +25,7 @@ export default function testsuite() {
   cloudSyncCoordinatorTest();
   cloudPurchaseRecordTest();
   cloudEntitlementPolicyTest();
+  settingsRulesTest();
+  loginHistoryRulesTest();
+  archiveRulesTest();
 }

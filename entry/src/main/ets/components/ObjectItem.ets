@@ -1,12 +1,20 @@
 import { ObjectInfo } from "../model/net/ApiTypes";
-import { LengthMetrics, LengthUnit } from "@kit.ArkUI";
+import { SymbolGlyphModifier } from "@kit.ArkUI";
 import { FileMenuType, ShowType } from "../model/MenuModel";
 import Constant from "../model/Constant";
 import { CommonUtil, FileType } from "../utils/CommonUtil";
 import { CloudThemeToken } from "../model/CloudTheme";
+import { CloudMaterial } from "../model/CloudMaterial";
 import { DateFormatUtil } from "../utils/DateFormatUtil";
+import { ArchiveRules } from "../utils/ArchiveRules";
+import { CloudApi } from "../model/net/CloudApi";
+import { FILE_ICON_THEME_TILE, FileIcons } from "../utils/FileIcons";
 
 const TAG = 'ObjectItem';
+// 「更多」侧边展开时的 › ，所有卡片共用一个
+const MORE_CHEVRON: SymbolGlyphModifier = new SymbolGlyphModifier($r('sys.symbol.chevron_right'))
+  .fontSize(CloudThemeToken.iconMd)
+  .fontColor([CloudThemeToken.textSecondary]);
 
 @Extend(Column)
 function itemStyle(selected: boolean = false) {
@@ -20,6 +28,17 @@ function itemStyle(selected: boolean = false) {
     width: CloudThemeToken.lineWidth,
     color: selected ? CloudThemeToken.primary : CloudThemeToken.transparent
   })
+}
+
+// 文件菜单项一律用系统 MenuItem 的 content 写法：自绘 builder 内容的菜单项在 PC 上鼠标移过去不出悬停预选框，
+// 标准写法的悬停、按压与键盘焦点都由系统绘制
+@Extend(MenuItem)
+function fileMenuItemStyle(color: ResourceColor) {
+  .contentFont({ size: CloudThemeToken.objectMenuTextSize, weight: FontWeight.Medium })
+  .contentFontColor(color)
+  // 系统 MenuItem 左内边距默认约 12，按原自绘项的边距和行高设置，菜单疏密不变
+  .padding({ left: CloudThemeToken.objectMenuHorizontalPadding })
+  .height(CloudThemeToken.menuItemLabelHeight)
 }
 
 @Extend(Text)
@@ -52,6 +71,13 @@ export struct ObjectItem {
   @Prop multiSelectMode: boolean = false
   @Prop selected: boolean = false
   @Prop shared: boolean = false
+  // 账号有压缩权限时，分享 / 压缩 / 解压收进「更多」二级菜单；没有时「分享」留在一级
+  @StorageProp(Constant.ARCHIVE_ENABLED) archiveEnabled: boolean = false
+  @StorageProp(Constant.WINDOW_WIDTH_VP) windowWidthVp: number = 0
+  // 文件图标主题，设置里切换后即时刷新
+  @StorageProp(Constant.FILE_ICON_THEME) fileIconTheme: string = FILE_ICON_THEME_TILE
+  // 文件名 Text 的实际宽度，判断名字是否被省略号截断用
+  @State nameBoxWidth: number = 0
 
   getThumbData(id: string): PixelMap|undefined {
     if (this.thumbImage.has(id)) {
@@ -85,13 +111,8 @@ export struct ObjectItem {
       item.metadata?.['sys:upload_session_id'] !== undefined
   }
 
-  getItemIcon(name: string, isDir: boolean) {
-    if (isDir) {
-      return $r("app.media.ic_folder_fill")
-    }
-    else {
-      return CommonUtil.getFileIconInfo(name).icon
-    }
+  getItemIcon(name: string, isDir: boolean): Resource {
+    return isDir ? FileIcons.folderIcon(this.fileIconTheme) : FileIcons.fileIcon(this.fileIconTheme, name)
   }
 
   getDisplayName(name: string, maxLength: number = CloudThemeToken.fileNameDisplayMaxLength): string {
@@ -105,6 +126,43 @@ export struct ObjectItem {
     const prefixLength = Math.max(CloudThemeToken.fileNameEdgeSegmentLength,
       maxLength - suffixLength - extension.length - CloudThemeToken.lineWidth)
     return `${baseName.substring(0, prefixLength)}…${baseName.substring(baseName.length - suffixLength)}${extension}`
+  }
+
+  /**
+   * PC 鼠标悬停卡片时显示的完整文件名；只在名字显示不全时有内容：
+   * 按字数截成了「前段…后段」，或宽度放不下被 Text 的省略号截断。名字完整可见时返回空串。
+   */
+  private nameTip(maxLength: number): string {
+    const display = this.getDisplayName(this.item.name, maxLength)
+    if (display !== this.item.name) {
+      return this.item.name
+    }
+    if (this.nameBoxWidth <= 0) {
+      return ''
+    }
+    const textWidthPx = this.getUIContext().getMeasureUtils().measureText({
+      textContent: display,
+      fontSize: CloudThemeToken.textSizeLarge,
+      fontWeight: FontWeight.Medium
+    })
+    return this.getUIContext().px2vp(textWidthPx) > this.nameBoxWidth ? this.item.name : ''
+  }
+
+  private onNameArea(area: Area): void {
+    this.nameBoxWidth = area.width as number
+  }
+
+  // 名字显示不全时才在卡片上叠一层透明覆盖层挂 bindTips：bindTips 传空串也会弹出一个空泡（MateBook 实测），
+  // 不能直接挂在卡片上按内容开关；覆盖层 HitTestMode.Transparent，点击、长按、右键仍由卡片响应
+  @Builder nameTipLayer(maxLength: number) {
+    if (this.nameTip(maxLength).length > 0) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .position({ x: 0, y: 0 })
+        .hitTestBehavior(HitTestMode.Transparent)
+        .bindTips(this.nameTip(maxLength))
+    }
   }
 
   getDateText(date: string): string {
@@ -153,6 +211,7 @@ export struct ObjectItem {
         Column({ space: CloudThemeToken.objectMetaGap }) {
           Text(this.getDisplayName(item.name, this.showType == ShowType.SHOW_LIST ? 42 : 26))
             .itemFileNameStyle()
+            .onAreaChange((_old: Area, area: Area) => this.onNameArea(area))
 
           Text(this.getDateText(item.date))
             .itemFileDateStyle()
@@ -174,6 +233,8 @@ export struct ObjectItem {
       .height('100%')
       .alignItems(VerticalAlign.Center)
       .justifyContent(FlexAlign.Start)
+
+      this.nameTipLayer(this.showType == ShowType.SHOW_LIST ? 42 : 26)
     }
     .height(this.showType == ShowType.SHOW_LIST ? CloudThemeToken.objectListRowHeight :
     CloudThemeToken.objectGridFolderHeight)
@@ -205,7 +266,7 @@ export struct ObjectItem {
             .draggable(false)
         } else {
           Stack({ alignContent: Alignment.BottomEnd }) {
-            Image(CommonUtil.getFileIconInfo(item.name).icon)
+            Image(this.getItemIcon(item.name, false))
               .width(CloudThemeToken.objectGridFileIconSize)
               .height(CloudThemeToken.objectGridFileIconSize)
               .draggable(false)
@@ -261,11 +322,12 @@ export struct ObjectItem {
       .layoutWeight(1)
       .borderRadius({ topLeft: CloudThemeToken.cardRadius, topRight: CloudThemeToken.cardRadius })
       .backgroundColor(this.hasThumb(item.id) ? CloudThemeToken.surfaceSubtle :
-        CommonUtil.getFileIconInfo(item.name).backgroundColor)
+        FileIcons.tileBackground(this.fileIconTheme, item.name))
 
       Column({ space: CloudThemeToken.objectMetaGap }) {
         Text(this.getDisplayName(item.name, CloudThemeToken.fileNameDisplayMaxLength))
           .itemFileNameStyle()
+          .onAreaChange((_old: Area, area: Area) => this.onNameArea(area))
 
         Text(this.getDateText(item.date))
           .itemFileDateStyle()
@@ -278,6 +340,8 @@ export struct ObjectItem {
       })
       .alignItems(HorizontalAlign.Start)
       .justifyContent(FlexAlign.Center)
+
+      this.nameTipLayer(CloudThemeToken.fileNameDisplayMaxLength)
     }
     .bindContextMenu(this.fileMenu(item), ResponseType.LongPress, {
       preview: MenuPreviewMode.IMAGE,
@@ -314,6 +378,7 @@ export struct ObjectItem {
         Column({ space: CloudThemeToken.objectMetaGap }) {
           Text(this.getDisplayName(item.name, 42))
             .itemFileNameStyle()
+            .onAreaChange((_old: Area, area: Area) => this.onNameArea(area))
 
           Text(this.getFileMetaText(item))
             .itemFileDateStyle()
@@ -331,6 +396,8 @@ export struct ObjectItem {
       .height('100%')
       .alignItems(VerticalAlign.Center)
       .justifyContent(FlexAlign.Start)
+
+      this.nameTipLayer(42)
     }
     .height(CloudThemeToken.objectListRowHeight)
     .padding({ left: CloudThemeToken.objectHorizontalPadding, right: CloudThemeToken.objectHorizontalPadding })
@@ -348,31 +415,45 @@ export struct ObjectItem {
     Menu() {
       MenuItemGroup() {
         if (item.type == Constant.OBJECT_DIR_TYPE) {
-          this.commonMenuItem($r('app.string.dir_enter'), FileMenuType.DIR_ENTER)
+          this.commonMenuItem($r('app.string.dir_enter'), $r('app.media.ic_menu_open'), FileMenuType.DIR_ENTER)
         } else {
-          this.commonMenuItem($r('app.string.preview'), FileMenuType.PREVIEW)
+          this.commonMenuItem($r('app.string.preview'), $r('app.media.ic_menu_preview'), FileMenuType.PREVIEW)
         }
-        this.commonMenuItem($r('app.string.more_multi_select'), FileMenuType.MULTI_SELECT)
-        this.commonMenuItem($r('app.string.file_details'), FileMenuType.DETAIL)
-        this.commonMenuItem($r('app.string.rename'), FileMenuType.RENAME)
-        this.commonMenuItem($r('app.string.copy'), FileMenuType.COPY)
-        this.commonMenuItem($r('app.string.move'), FileMenuType.MOVE)
-        this.commonMenuItem($r('app.string.cloud_share'), FileMenuType.CREATE_SHARE)
+        this.commonMenuItem($r('app.string.more_multi_select'), $r('app.media.ic_menu_multi_select'),
+          FileMenuType.MULTI_SELECT)
+        // 图片的「保存到相册」是高频操作，提到第一组详细信息之前；其它文件的「下载」仍单独成组
+        if (this.isImageFile(item)) {
+          this.commonMenuItem($r('app.string.save_to_gallery'), $r('app.media.ic_menu_save_image'),
+            FileMenuType.DOWNLOAD)
+        }
+        this.commonMenuItem($r('app.string.file_details'), $r('app.media.ic_menu_info'), FileMenuType.DETAIL)
+        this.commonMenuItem($r('app.string.rename'), $r('app.media.ic_menu_rename'), FileMenuType.RENAME)
+        this.commonMenuItem($r('app.string.copy'), $r('app.media.ic_menu_copy'), FileMenuType.COPY)
+        this.commonMenuItem($r('app.string.move'), $r('app.media.ic_menu_move'), FileMenuType.MOVE)
+        if (this.archiveEnabled) {
+          MenuItem({
+            startIcon: $r('app.media.ic_menu_more'),
+            content: '更多',
+            builder: (): void => this.moreSubMenu(item),
+            // 侧边展开时系统不画 › （MateBook 实测）；层叠展开自带会旋转的箭头，不覆盖
+            symbolEndIcon: this.isSideExpand() ? MORE_CHEVRON : undefined
+          })
+            .fileMenuItemStyle(CloudThemeToken.textPrimary)
+        } else {
+          this.commonMenuItem($r('app.string.cloud_share'), $r('app.media.ic_menu_share'), FileMenuType.CREATE_SHARE)
+        }
       }
 
-      if (item.type == 'file') {
+      if (item.type == 'file' && !this.isImageFile(item)) {
         MenuItemGroup() {
-          this.commonMenuItem(
-            CommonUtil.getFileType(item.name) === FileType.IMAGE
-              ? $r('app.string.save_to_gallery')
-              : $r('app.string.file_download'),
-            FileMenuType.DOWNLOAD)
+          this.commonMenuItem($r('app.string.file_download'), $r('app.media.ic_menu_download'), FileMenuType.DOWNLOAD)
         }
       }
 
       MenuItemGroup() {
-        MenuItem(this.commonMenuBuilder($r('app.string.delete')))
-          .contentFontColor(CloudThemeToken.danger)
+        // 图标本身就是危险红（深浅色各一份），系统菜单项不给 startIcon 着色
+        MenuItem({ startIcon: $r('app.media.ic_menu_delete'), content: $r('app.string.delete') })
+          .fileMenuItemStyle(CloudThemeToken.danger)
           .onClick(() => {
             if (this.onMenuClick) {
               this.onMenuClick(item, FileMenuType.DELETE)
@@ -381,51 +462,44 @@ export struct ObjectItem {
       }
     }
     .width(CloudThemeToken.menuWidth)
+    // 手机层叠展开（子菜单盖在原菜单上，菜单不变高）；宽屏侧边展开
+    .subMenuExpandingMode(this.isSideExpand() ? SubMenuExpandingMode.SIDE_EXPAND : SubMenuExpandingMode.STACK_EXPAND)
     .padding(CloudThemeToken.zero)
     .margin(CloudThemeToken.zero)
-    .backgroundColor(CloudThemeToken.surface)
-    .menuItemDivider({
-      color: CloudThemeToken.line,
-      strokeWidth: {value: CloudThemeToken.strongLineWidth, unit: LengthUnit.PX}
-    })
-    .menuItemGroupDivider({
-      color: CloudThemeToken.surfaceSubtle,
-      strokeWidth: LengthMetrics.vp(CloudThemeToken.spacingSm),
-      startMargin: LengthMetrics.vp(CloudThemeToken.zero),
-      endMargin: LengthMetrics.vp(CloudThemeToken.zero)
-    })
+    // 分隔用系统默认（组间一条内缩细线、组内不画线），与文件页右上角「更多」菜单一致；
+    // 实色项间线和整宽粗分组带压在磨砂材质上会把菜单切成几段
+    .backgroundColor(CloudMaterial.materialSurface(CloudThemeToken.surface))
   }
 
-  @Builder commonMenuItem(title: ResourceStr, type: FileMenuType) {
-    MenuItem(this.commonMenuBuilder(title))
+  private isImageFile(item: ObjectInfo): boolean {
+    return item.type == 'file' && CommonUtil.getFileType(item.name) === FileType.IMAGE
+  }
+
+  private isSideExpand(): boolean {
+    return this.windowWidthVp >= CloudThemeToken.breakpointMd
+  }
+
+  @Builder moreSubMenu(item: ObjectInfo) {
+    Menu() {
+      this.commonMenuItem($r('app.string.cloud_share'), $r('app.media.ic_menu_share'), FileMenuType.CREATE_SHARE)
+      this.commonMenuItem('压缩', $r('app.media.ic_menu_compress'), FileMenuType.COMPRESS)
+      if (item.type != Constant.OBJECT_DIR_TYPE && ArchiveRules.canExtract(item.name, CloudApi.isV4())) {
+        this.commonMenuItem('解压到…', $r('app.media.ic_menu_extract'), FileMenuType.EXTRACT)
+      }
+    }
+    .width(CloudThemeToken.menuWidth)
+    .backgroundColor(CloudMaterial.materialSurface(CloudThemeToken.surface))
+  }
+
+  // 图标是与「我的」页同款的线性图标（ic_menu_*），系统菜单项不给 startIcon 着色，故按深浅色各备一份
+  @Builder commonMenuItem(title: ResourceStr, icon: Resource, type: FileMenuType) {
+    MenuItem({ startIcon: icon, content: title })
+      .fileMenuItemStyle(CloudThemeToken.textPrimary)
       .onClick(() => {
         if (this.onMenuClick) {
           this.onMenuClick(this.item, type)
         }
       })
-  }
-
-  @Builder commonMenuBuilder(content: ResourceStr, isSelected?: boolean) {
-    Row() {
-      Text(content)
-        .fontSize(CloudThemeToken.objectMenuTextSize)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(CloudThemeToken.textPrimary)
-        .height(CloudThemeToken.menuItemLabelHeight)
-        .layoutWeight(1)
-
-      Image(isSelected ? $r('app.media.ic_selected') : '')
-        .width(CloudThemeToken.objectMenuIconSize)
-        .height(CloudThemeToken.objectMenuIconSize)
-    }
-    .padding({
-      left: CloudThemeToken.objectMenuHorizontalPadding,
-      right: CloudThemeToken.objectMenuHorizontalPadding
-    })
-    .width('100%')
-    .height(CloudThemeToken.menuItemLabelHeight)
-    .alignItems(VerticalAlign.Center)
-    .justifyContent(FlexAlign.SpaceBetween)
   }
 
   @Builder sharedBadge() {

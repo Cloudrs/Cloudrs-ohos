@@ -1,8 +1,8 @@
 import { common } from "@kit.AbilityKit";
 import { BusinessError } from "@kit.BasicServicesKit";
-import { CommonTitle } from "../components/CommonTitle";
 import Constant from "../model/Constant";
 import { CloudThemeToken } from "../model/CloudTheme";
+import { CloudMaterial } from '../model/CloudMaterial';
 import { CloudApi } from "../model/net/CloudApi";
 import AppLogger from "../utils/AppLogger";
 import { showToast } from "../utils/ToastUtil";
@@ -14,6 +14,7 @@ const ABOUT_TAG: string = 'AboutPage'
 const GITHUB_URL: string = 'https://github.com/Cloudrs/Cloudrs-ohos'
 const GITEE_URL: string = 'https://gitee.com/larriti/cloudrs-ohos'
 
+/** 关于：「我的」页里以半模态打开（宽屏为居中弹窗），与反馈一致 */
 @Component
 export struct AboutPage {
   @StorageProp(Constant.NAV_BOTTOM_RECT_HEIGHT) bottomRectHeight: number = 0;
@@ -22,7 +23,6 @@ export struct AboutPage {
   @State cloudApiVersion: string = ''
   /** 版本号那一行是否正显示构建来源，点一下切换 */
   @State showGitCommit: boolean = false
-  embedded: boolean = false
 
   aboutToAppear(): void {
     this.cloudApiVersion = this.initialApiVersionText()
@@ -67,10 +67,6 @@ export struct AboutPage {
     // 不知道自己在看什么。底部安全距挂在最外层，滚动视口本身即止步于导航条之上，
     // 内容任何时刻都不会经过导航条底下。
     Column({ space: CloudThemeToken.aboutPageGap }) {
-      if (!this.embedded) {
-        CommonTitle({title: $r('app.string.about')})
-      }
-
       this.logoTitle()
 
       Scroll() {
@@ -109,11 +105,11 @@ export struct AboutPage {
     }
     .width('100%')
     .height('100%')
-    // 导航条高度必须原样留出，上面只压一道细缝：本页最后一行是备案号，
-    // 不是可点控件，不需要留出触摸安全距
+    // 导航条高度必须原样留出，上面只压一道细缝：本页最后一行是备案号，不是可点控件，不需要留出触摸安全距
     .padding({ bottom: this.bottomRectHeight + CloudThemeToken.spacingSm })
     .alignItems(HorizontalAlign.Center)
-    .backgroundColor(CloudThemeToken.background)
+    // 让位给半模态的系统材质
+    .backgroundColor(CloudMaterial.materialSurface(CloudThemeToken.background))
   }
 
   @Builder logoTitle() {

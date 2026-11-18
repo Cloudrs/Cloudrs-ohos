@@ -2,6 +2,7 @@ import Constant from '../model/Constant';
 import { LoginParam } from '../model/net/LoginParam';
 import { FileSearchParam, ImagePreview, PhotoLocalPreviewParam, TextPreviewParam, VideoPreview } from '../model/Params';
 import { CloudThemeToken } from '../model/CloudTheme';
+import { CloudMaterial } from '../model/CloudMaterial';
 import { CloudRouter, UserSwitchResult } from '../utils/CloudRouter';
 import { AppBoot } from '../utils/AppBoot';
 import { HomePage } from './HomePage';
@@ -9,11 +10,14 @@ import { LoginPage } from './LoginPage';
 import { ImagePreviewPage } from './ImagePreview';
 import { VideoPreviewPage } from './VideoPreview';
 import { TextPreviewPage } from './TextPreview';
-import { AboutPage } from './AboutPage';
 import { CloudSyncPage } from './CloudSyncPage';
-import { CommonTitle } from '../components/CommonTitle';
+import { SettingsPage } from './SettingsPage';
+import { AccountSecurityPage } from './AccountSecurityPage';
+import { PhotoBackupPage } from './PhotoBackupPage';
 import { FileSearchPage } from './FileSearchPage';
 import { PhotoLocalPreviewPage } from './PhotoLocalPreview';
+import { WindowControls } from '../components/WindowControls';
+import { TabId } from '../model/TabData';
 import { window } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
@@ -29,6 +33,9 @@ struct Index {
   @State rootPage: string = '';
   @State rootLoginParam: LoginParam = new LoginParam(false, Constant.HOME_PAGE);
   @State overlayPage: string = '';
+  @StorageProp(Constant.WINDOW_CONTROLS_CUSTOM) windowControlsCustom: boolean = false;
+  @StorageProp(Constant.HOME_TAB_INDEX) homeTabIndex: number = TabId.FILES;
+  @StorageProp(Constant.WINDOW_WIDTH_VP) windowWidthVp: number = 0;
   @State fileSearchVisible: boolean = false;
   @State imagePreviewParam: ImagePreview = new ImagePreview('', '', '');
   @State videoPreviewParam: VideoPreview = new VideoPreview('', '', '');
@@ -42,6 +49,9 @@ struct Index {
   private keyboardHeightListener: ((heightPx: number) => void) | undefined = undefined;
 
   aboutToAppear(): void {
+    // 触一下，把「本机走哪条材质路径」记进启动日志
+    CloudMaterial.supported;
+    CloudMaterial.logDiagnostics();
     initToastUiContext(this.getUIContext());
     this.setupWindowMetrics();
     CloudRouter.init(
@@ -325,11 +335,61 @@ struct Index {
       .navDestination((name: string, param: Object) => {
         this.destinationBuilder(name, param);
       })
+      // 二级页滑入时底下的页面联动左移
+      .translate({ x: this.isSlideOverlayVisible() ? -this.windowWidthVp * CloudThemeToken.pageSlideUnderlayShift : 0 })
+      .animation({ duration: CloudThemeToken.pageSlideDuration, curve: Curve.Friction })
+
+      // 二级页滑入时压暗底下的页面；不拦截触摸
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor(Color.Black)
+        .opacity(this.isSlideOverlayVisible() ? CloudThemeToken.pageSlideUnderlayDim : 0)
+        .animation({ duration: CloudThemeToken.pageSlideDuration, curve: Curve.Friction })
+        .hitTestBehavior(HitTestMode.None)
 
       this.overlayBuilder()
+
+      // 2in1 自绘窗口三键：叠在所有页面与覆盖层之上，各页标题栏右侧已按 TITLE_BUTTON_INSET_END 让位
+      if (this.windowControlsCustom) {
+        WindowControls({
+          hideInFullScreen: this.overlayPage === Constant.VIDEO_PREVIEW_PAGE,
+          showDivider: this.windowControlsDividerVisible()
+        })
+          .position({ top: 0, right: 0 })
+          .zIndex(CloudThemeToken.overlayZIndex + 1)
+      }
     }
     .width('100%')
     .height('100%')
+  }
+
+
+  // 窗口三键左侧紧挨着页面自己的标题栏按钮时才显示分隔竖线：
+  // 文件/相册/下载 Tab、搜索、图片与文本预览有按钮；我的、登录、视频与本地照片预览没有
+  private windowControlsDividerVisible(): boolean {
+    if (this.overlayPage.length > 0) {
+      return this.overlayPage === Constant.IAMGE_PREVIEW_PAGE || this.overlayPage === Constant.TEXT_PREVIEW_PAGE ||
+        this.overlayPage === Constant.FILE_SEARCH_PAGE;
+    }
+    if (this.rootPage !== Constant.HOME_PAGE) {
+      return false;
+    }
+    return this.homeTabIndex !== TabId.MINE;
+  }
+
+  // 走整页滑入转场的覆盖层是否在屏上；图片、视频、本地照片预览有各自的进出方式，不在此列。
+  // 原先这些页面是淡入 + 右移 40vp，淡入过程中新页半透明，底下我的页的白卡片会透出来、看起来闪一下
+  private isSlideOverlayVisible(): boolean {
+    return this.fileSearchVisible || this.overlayPage === Constant.TEXT_PREVIEW_PAGE ||
+      this.overlayPage === Constant.SETTINGS_PAGE || this.overlayPage === Constant.ACCOUNT_SECURITY_PAGE ||
+      this.overlayPage === Constant.PHOTO_BACKUP_PAGE || this.overlayPage === Constant.CLOUD_SYNC_PAGE ||
+      this.overlayPage === Constant.RESTORED_ACCOUNT_LOGIN_PAGE;
+  }
+
+  private pageSlideTransition(): TransitionEffect {
+    return TransitionEffect.translate({ x: this.windowWidthVp })
+      .animation({ duration: CloudThemeToken.pageSlideDuration, curve: Curve.Friction });
   }
 
   @Builder rootBuilder() {
@@ -352,10 +412,7 @@ struct Index {
       FileSearchPage({ routeParam: this.fileSearchParam })
         .width('100%')
         .height('100%')
-        .transition(TransitionEffect.OPACITY
-          .animation({ duration: CloudThemeToken.defaultAnimationDuration, curve: Curve.EaseOut })
-          .combine(TransitionEffect.translate({ x: CloudThemeToken.iconBoxLg })
-            .animation({ duration: CloudThemeToken.defaultAnimationDuration, curve: Curve.EaseOut })))
+        .transition(this.pageSlideTransition())
         .zIndex(CloudThemeToken.overlayZIndex)
     }
 
@@ -369,26 +426,33 @@ struct Index {
       TextPreviewPage({ routeParam: this.textPreviewParam })
         .width('100%')
         .height('100%')
-        .transition(TransitionEffect.OPACITY
-          .animation({ duration: CloudThemeToken.defaultAnimationDuration, curve: Curve.EaseOut })
-          .combine(TransitionEffect.translate({ x: CloudThemeToken.iconBoxLg })
-            .animation({ duration: CloudThemeToken.defaultAnimationDuration, curve: Curve.EaseOut })))
+        .transition(this.pageSlideTransition())
         .zIndex(CloudThemeToken.overlayZIndex)
     } else if (this.overlayPage === Constant.CLOUD_SYNC_PAGE) {
       CloudSyncPage()
         .width('100%')
         .height('100%')
+        .transition(this.pageSlideTransition())
         .zIndex(CloudThemeToken.overlayZIndex)
     } else if (this.overlayPage === Constant.RESTORED_ACCOUNT_LOGIN_PAGE) {
       this.restoredLoginBuilder(this.restoredAccountLoginParam)
-    } else if (this.overlayPage === Constant.ABOUT_PAGE) {
-      AboutPage()
+    } else if (this.overlayPage === Constant.SETTINGS_PAGE) {
+      SettingsPage()
         .width('100%')
         .height('100%')
-        .transition(TransitionEffect.OPACITY
-          .animation({ duration: CloudThemeToken.defaultAnimationDuration, curve: Curve.EaseOut })
-          .combine(TransitionEffect.translate({ x: CloudThemeToken.iconBoxLg })
-            .animation({ duration: CloudThemeToken.defaultAnimationDuration, curve: Curve.EaseOut })))
+        .transition(this.pageSlideTransition())
+        .zIndex(CloudThemeToken.overlayZIndex)
+    } else if (this.overlayPage === Constant.ACCOUNT_SECURITY_PAGE) {
+      AccountSecurityPage()
+        .width('100%')
+        .height('100%')
+        .transition(this.pageSlideTransition())
+        .zIndex(CloudThemeToken.overlayZIndex)
+    } else if (this.overlayPage === Constant.PHOTO_BACKUP_PAGE) {
+      PhotoBackupPage()
+        .width('100%')
+        .height('100%')
+        .transition(this.pageSlideTransition())
         .zIndex(CloudThemeToken.overlayZIndex)
     } else if (this.overlayPage === Constant.PHOTO_LOCAL_PREVIEW_PAGE) {
       PhotoLocalPreviewPage({ routeParam: this.photoLocalPreviewParam })
@@ -398,17 +462,13 @@ struct Index {
     }
   }
 
+  // LoginPage 自带 HdsNavigation MINI 标题栏（含返回键），这里不再包标题
   @Builder restoredLoginBuilder(param: LoginParam) {
-    Column() {
-      CommonTitle({ title: '登录恢复的账号' })
-      LoginPage({ routeParam: param, showCloudRestoreEntry: false })
-        .width('100%')
-        .layoutWeight(1)
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(CloudThemeToken.background)
-    .zIndex(CloudThemeToken.overlayZIndex)
+    LoginPage({ routeParam: param, showCloudRestoreEntry: false })
+      .width('100%')
+      .height('100%')
+      .backgroundColor(CloudThemeToken.background)
+      .zIndex(CloudThemeToken.overlayZIndex)
   }
 
   @Builder destinationBuilder(name: string, param: Object) {
@@ -419,12 +479,12 @@ struct Index {
         }
         .width('100%')
         .height('100%')
-        .backgroundColor(CloudThemeToken.previewBackground)
+        .backgroundColor(CloudThemeToken.background)
       }
       .hideTitleBar(true)
       .width('100%')
       .height('100%')
-      .backgroundColor(CloudThemeToken.previewBackground)
+      .backgroundColor(CloudThemeToken.background)
     } else if (name === Constant.VIDEO_PREVIEW_PAGE) {
       NavDestination() {
         Stack() {
@@ -432,12 +492,12 @@ struct Index {
         }
         .width('100%')
         .height('100%')
-        .backgroundColor(CloudThemeToken.previewBackground)
+        .backgroundColor(CloudThemeToken.background)
       }
       .hideTitleBar(true)
       .width('100%')
       .height('100%')
-      .backgroundColor(CloudThemeToken.previewBackground)
+      .backgroundColor(CloudThemeToken.background)
     } else if (name === Constant.TEXT_PREVIEW_PAGE) {
       NavDestination() {
         Stack() {
@@ -467,10 +527,36 @@ struct Index {
       }
       .hideTitleBar(true)
       .backgroundColor(CloudThemeToken.background)
-    } else if (name === Constant.ABOUT_PAGE) {
+    } else if (name === Constant.SETTINGS_PAGE) {
       NavDestination() {
         Stack() {
-          AboutPage()
+          SettingsPage()
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor(CloudThemeToken.background)
+      }
+      .hideTitleBar(true)
+      .width('100%')
+      .height('100%')
+      .backgroundColor(CloudThemeToken.background)
+    } else if (name === Constant.ACCOUNT_SECURITY_PAGE) {
+      NavDestination() {
+        Stack() {
+          AccountSecurityPage()
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor(CloudThemeToken.background)
+      }
+      .hideTitleBar(true)
+      .width('100%')
+      .height('100%')
+      .backgroundColor(CloudThemeToken.background)
+    } else if (name === Constant.PHOTO_BACKUP_PAGE) {
+      NavDestination() {
+        Stack() {
+          PhotoBackupPage()
         }
         .width('100%')
         .height('100%')

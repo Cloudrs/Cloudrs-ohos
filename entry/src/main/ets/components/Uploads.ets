@@ -2,8 +2,11 @@ import { LengthMetrics, LengthUnit } from "@kit.ArkUI"
 import { EmptyState } from "./EmptyState"
 import { FileModelState } from "../model/FileModel"
 import { CloudThemeToken } from "../model/CloudTheme"
+import { CloudMaterial } from "../model/CloudMaterial"
 import { TransportObject } from "../model/TransportObject"
 import { CommonUtil } from "../utils/CommonUtil"
+import { FILE_ICON_THEME_TILE, FileIcons } from "../utils/FileIcons"
+import Constant from "../model/Constant"
 import LazyDataSource from "../utils/LazyDataSource"
 import { TransferStateUtil } from "../utils/TransferStateUtil"
 import { TransferAction } from "./Downloads"
@@ -13,6 +16,7 @@ const TAG = 'Uploads'
 @Component
 export struct Uploads {
   @ObjectLink uploadObjects: LazyDataSource<TransportObject>
+  @StorageProp(Constant.FILE_ICON_THEME) fileIconTheme: string = FILE_ICON_THEME_TILE
   onAction?: (object: TransportObject, action: TransferAction) => void
 
   build() {
@@ -37,20 +41,24 @@ export struct Uploads {
           }, (item: TransportObject, index) => item.id + index)
         }
         .scrollBar(BarState.Off)
+        // 列表直接放在半模态材质上，滚动时上下边缘渐隐，避免条目被齐刷刷切断
+        .fadingEdge(true)
         .width('100%')
         .height('100%')
       }
     }
     .height('100%')
     .width('100%')
-    .backgroundColor(CloudThemeToken.background)
+    // 不铺底色，让出半模态材质；空状态在剩余空间居中
+    .justifyContent(FlexAlign.Center)
   }
 
   @Builder noItem() {
     EmptyState({
       icon: $r('app.media.ic_arrowshape_up'),
       title: $r('app.string.no_upload_task'),
-      description: '上传任务会显示在这里。'
+      description: '上传任务会显示在这里。',
+      plain: true
     })
   }
 
@@ -64,7 +72,7 @@ export struct Uploads {
 
   @Builder uploadItem(object: TransportObject) {
     Row({ space: CloudThemeToken.transferItemGap }) {
-      Image(CommonUtil.getFileIconInfo(object.item.name).icon)
+      Image(FileIcons.fileIcon(this.fileIconTheme, object.item.name))
         .width(CloudThemeToken.transferFileIconSize)
         .height(CloudThemeToken.transferFileIconSize)
 
@@ -130,7 +138,7 @@ export struct Uploads {
     .width('100%')
     .padding(CloudThemeToken.transferItemPadding)
     .borderRadius(CloudThemeToken.cardRadius)
-    .backgroundColor(CloudThemeToken.surface)
+    .backgroundColor(CloudMaterial.cardBackground(CloudThemeToken.surface))
     .alignItems(VerticalAlign.Center)
     .justifyContent(FlexAlign.Center)
   }

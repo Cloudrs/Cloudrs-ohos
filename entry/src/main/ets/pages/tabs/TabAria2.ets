@@ -1,21 +1,27 @@
 import Constant from "../../model/Constant";
 import { Aria2Downloading,
   Aria2Files,
-  Aria2Finished, Aria2Status,
-  TaskError,
+  Aria2Finished, Aria2FinishedList, Aria2Status,
   UserTask, UserTasks } from "../../model/net/ApiTypes";
 import { CloudApi } from "../../model/net/CloudApi";
-import { ContentItem, SegmentButton, SegmentButtonItemTuple, SegmentButtonOptions } from "@kit.ArkUI";
+import { ContentItem, LengthMetrics, SegmentButton, SegmentButtonItemTuple, SegmentButtonOptions } from "@kit.ArkUI";
+import {
+  DividerShowType, HdsNavigation, HdsNavigationMenuItemOptions, HdsNavigationTitleMode, ScrollEffectType, hdsMaterial
+} from "@kit.UIDesignKit";
 import LazyDataSource from "../../utils/LazyDataSource";
 import { Aria2FinishedDetail } from "../../components/Aria2FinishedDetail";
+import { TaskQueueDetail } from "../../components/TaskQueueDetail";
+import { TASK_STATUS_COMPLETED, TASK_STATUS_ERROR, TASK_STATUS_PROCESSING, TaskQueueText } from "../../utils/TaskQueueText";
 import { CommonUtil } from "../../utils/CommonUtil";
 import { Aria2Create } from "../../components/Aria2Create";
 import { showToast, showToastTips, ToastType } from "../../utils/ToastUtil";
-import { CloudScaffold } from "../../components/CloudScaffold";
+
 import { CloudThemeToken } from "../../model/CloudTheme";
+import { CloudMaterial } from "../../model/CloudMaterial";
 import AppLogger from "../../utils/AppLogger";
+import { WindowMover } from "../../utils/WindowMover";
 import { EmptyState } from "../../components/EmptyState";
-import { CloudActionButton } from "../../components/CloudActionButton";
+
 import { DateFormatUtil } from "../../utils/DateFormatUtil";
 import { showCloudConfirmDialog } from "../../utils/CloudDialogUtil";
 import { ActiveAccount } from "../../utils/ActiveAccount";
@@ -31,7 +37,13 @@ export struct TabRemoteDown {
   @Watch('onAccountChanged')
   @StorageProp(Constant.ACTIVE_ACCOUNT_SCOPE) accountScope: string = ''
   @StorageProp(Constant.TAB_BAR_HEIGHT) tabBarHeight: number = 0;
+  // 其它页面请求切到某个分段（如压缩浮条的「查看」→ 任务队列），处理完复位为 -1
+  @Watch('onSegmentRequest')
+  @StorageLink(Constant.ARIA2_SEGMENT_REQUEST) segmentRequest: number = -1
   @StorageProp(Constant.WINDOW_WIDTH_VP) sheetLayoutWidth: number = 0;
+  // 2in1 窗口三键区宽度；其它设备为 0
+  @StorageProp(Constant.TITLE_BUTTON_INSET_END) titleButtonInsetEnd: number = 0;
+  @StorageProp(Constant.SYSTEM_TOP_RECT_HEIGHT) topRectHeight: number = 0;
   @State selectCapsuleOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
     buttons: [{ text: $r('app.string.download_offline') }, { text: $r('app.string.task_queue') }] as SegmentButtonItemTuple,
     multiply: false,
@@ -46,15 +58,23 @@ export struct TabRemoteDown {
   @State selectedIndexes: number[] = [CloudThemeToken.primarySegmentIndex]
   @State downloadRefresh: boolean = false
   @State tasksQueueRefresh: boolean = false
-  private finishedPage: number = 1
-  private isLastFinishedPage: boolean = false
-  private tasksQueuePage: number = 1
-  private isLastTasksQueuePage: boolean = false
+  // 下拉距离，驱动标题栏下方的刷新提示（两个分段同一时刻只挂一个 Refresh，共用即可）
+  @State refreshPullOffset: number = 0
+  // 两个列表都由 native 一次拉全，不再翻页；超过上限时 truncated 为 true，底部提示更早的没拉
+  @State finishedTruncated: boolean = false
+  @State tasksQueueTruncated: boolean = false
+  // 列表请求序号：每次整表拉取 +1（换账号也 +1），回调序号对不上就丢弃，
+  // 免得慢回来的旧响应盖掉新结果
+  private finishedRequestSeq: number = 0
+  private tasksQueueRequestSeq: number = 0
   private scroller: Scroller = new Scroller()
   private tasksQueueScroller: Scroller = new Scroller()
   @State currentFinishedDetail: Aria2Finished|undefined = undefined
   @State currentFinishedIndex: number = -1
   @State showTaskDetailSheet: boolean = false
+  // 任务队列点卡片看详情：卡片放不下的长文件名 / 路径 / 失败原因
+  @State currentQueueTask: UserTask|undefined = undefined
+  @State showQueueTaskSheet: boolean = false
   private timerId?: number = undefined
   @State showCreateSheet: boolean = false
   // v4 只有管理员能删已结束的任务记录（普通用户压根没有这个接口），v3 谁都能删。
@@ -63,10 +83,14 @@ export struct TabRemoteDown {
   // 只有真的问出结果才算数；失败不置位，留给下次切回本页重试
   private deletePermissionResolved: boolean = false
   private initialDataRequested: boolean = false
+  // 浮条「查看」跳来时任务队列可能是早先拉的，看不到刚提交的任务；等本页变成活动页再拉一次
+  private queueRefreshPending: boolean = false
   private loadedAccountScope: string = ''
 
   aboutToAppear(): void {
     this.loadedAccountScope = ActiveAccount.current()
+    // TabContent 首次切到才创建，分段请求可能在创建前就写进了 AppStorage，@Watch 不会对初始值触发
+    this.onSegmentRequest()
     this.loadInitialDataIfActive()
     this.refreshDeletePermission()
   }
@@ -81,6 +105,7 @@ export struct TabRemoteDown {
       return
     }
     this.loadInitialDataIfActive()
+    this.refreshQueueIfPending()
     // 和列表不同，权限只要还没问出结果就每次切回本页重试一次：
     // 本组件首页常驻，被 initialDataRequested 挡住的话一次网络抖动
     // 就会让管理员整个会话都看不到删除按钮
@@ -100,20 +125,45 @@ export struct TabRemoteDown {
     this.totalDownloading = 0
     this.aria2FinishedSource.clear()
     this.totalFinished = 0
-    this.finishedPage = 1
-    this.isLastFinishedPage = false
+    this.finishedTruncated = false
+    this.finishedRequestSeq++
     this.tasksQueueSource.clear()
     this.totalTasks = 0
-    this.tasksQueuePage = 1
-    this.isLastTasksQueuePage = false
+    this.tasksQueueTruncated = false
+    this.tasksQueueRequestSeq++
     this.showTaskDetailSheet = false
     this.currentFinishedDetail = undefined
     this.currentFinishedIndex = -1
+    this.showQueueTaskSheet = false
+    this.currentQueueTask = undefined
     this.canDeleteFinished = false
     this.deletePermissionResolved = false
     this.initialDataRequested = false
+    this.queueRefreshPending = false
     this.loadInitialDataIfActive()
     this.refreshDeletePermission()
+  }
+
+  private onSegmentRequest(): void {
+    if (this.segmentRequest < 0) {
+      return
+    }
+    const index = this.segmentRequest
+    this.segmentRequest = -1
+    this.selectedIndexes = [index]
+    // 还没拉过的话首拉就是最新的，不用补
+    if (index === Constant.ARIA2_TASK_QUEUE_SEGMENT && this.initialDataRequested) {
+      this.queueRefreshPending = true
+      this.refreshQueueIfPending()
+    }
+  }
+
+  private refreshQueueIfPending(): void {
+    if (!this.queueRefreshPending || !this.isActive) {
+      return
+    }
+    this.queueRefreshPending = false
+    this.getUserTasks()
   }
 
   private loadInitialDataIfActive(): void {
@@ -122,8 +172,8 @@ export struct TabRemoteDown {
     }
     this.initialDataRequested = true
     this.getAria2Downloading()
-    this.getAria2Finished(true)
-    this.getUserTasks(true)
+    this.getAria2Finished()
+    this.getUserTasks()
   }
 
   private refreshDeletePermission(): void {
@@ -159,8 +209,7 @@ export struct TabRemoteDown {
     }
     if (this.timerId === undefined) {
       this.timerId = setInterval(() => {
-        this.getAria2Downloading()
-        this.getAria2Finished(true, true)
+        this.getAria2Downloading(true)
       }, interval)
     }
   }
@@ -172,7 +221,11 @@ export struct TabRemoteDown {
     }
   }
 
-  getAria2Downloading() {
+  /**
+   * @param refreshFinishedOnEnd 轮询时传 true：有任务从「下载中」消失（结束了）才重拉已完成列表，
+   *   不再每轮都整表重拉
+   */
+  getAria2Downloading(refreshFinishedOnEnd: boolean = false) {
     if (!this.isActive) {
       return
     }
@@ -180,6 +233,9 @@ export struct TabRemoteDown {
       onSuccess: (data) => {
         if (!this.isActive) {
           return
+        }
+        if (refreshFinishedOnEnd && this.hasEndedDownload(this.aria2Downloading, data)) {
+          this.getAria2Finished()
         }
         if (data.length > 0) {
           this.aria2Downloading = data
@@ -204,94 +260,224 @@ export struct TabRemoteDown {
     })
   }
 
-  getAria2Finished(isFresh: boolean, softRefresh: boolean = false) {
+  /** 上一轮还在下载、这一轮不见了的任务，说明已经结束（进了已完成列表） */
+  private hasEndedDownload(previous: Aria2Downloading[], current: Aria2Downloading[]): boolean {
+    const currentGids = new Set<string>(current.map((item: Aria2Downloading) => this.getDownloadingGid(item)))
+    return previous.some((item: Aria2Downloading) => !currentGids.has(this.getDownloadingGid(item)))
+  }
+
+  // 拉取期间旧列表照常显示，回来后整表替换，不会先闪一下空状态。
+  // 切走本页时回来的结果也照收：首次加载只发一次，丢了就要等用户手动下拉
+  getAria2Finished() {
     if (!this.isActive) {
       return
     }
-    if (isFresh && !softRefresh) {
-      this.aria2FinishedSource.clear()
-      this.finishedPage = 1
-      this.isLastFinishedPage = false
-    }
-
-    const targetPage = isFresh ? 1 : this.finishedPage
-    CloudApi.aria2Finished(targetPage, {
-      onSuccess: (data) => {
-        if (!this.isActive) {
+    this.finishedRequestSeq++
+    const requestSeq = this.finishedRequestSeq
+    CloudApi.aria2Finished({
+      onSuccess: (data: Aria2FinishedList) => {
+        if (requestSeq !== this.finishedRequestSeq) {
+          AppLogger.info(TAG, 'drop stale finished list')
           return
         }
-        if (isFresh && softRefresh) {
-          this.aria2FinishedSource.replaceAll(data)
-          this.finishedPage = data.length > 0 ? 2 : 1
-          this.isLastFinishedPage = data.length === 0
-        } else if (data.length > 0) {
-          this.aria2FinishedSource.pushArrayData(data)
-          this.finishedPage++
-          console.debug(TAG, 'finished number: ' + this.totalFinished)
-        } else {
-          this.isLastFinishedPage = true
-          AppLogger.warn(TAG, 'finished no found in this page ' + this.finishedPage)
-        }
-        this.downloadRefresh = false
+        this.aria2FinishedSource.replaceAll(data.tasks)
         this.totalFinished = this.aria2FinishedSource.totalCount()
+        this.finishedTruncated = data.truncated
+        this.downloadRefresh = false
+        console.debug(TAG, `finished number: ${this.totalFinished}, truncated: ${data.truncated}`)
       },
       onFailure: (msg) => {
+        if (requestSeq !== this.finishedRequestSeq) {
+          return
+        }
         this.downloadRefresh = false
         AppLogger.error(TAG, 'Aria2 finished get failed, msg: ' + msg)
       }
     })
   }
 
-  getUserTasks(isFresh: boolean) {
+  getUserTasks() {
     if (!this.isActive) {
       return
     }
-    if (isFresh) {
-      this.tasksQueueSource.clear()
-      this.tasksQueuePage = 1
-      this.isLastTasksQueuePage = false
-    }
-
-    CloudApi.userTasks(this.tasksQueuePage, {
+    this.tasksQueueRequestSeq++
+    const requestSeq = this.tasksQueueRequestSeq
+    CloudApi.userTasks({
       onSuccess: (data: UserTasks) => {
-        if (!this.isActive) {
+        if (requestSeq !== this.tasksQueueRequestSeq) {
+          AppLogger.info(TAG, 'drop stale task queue')
           return
         }
-        if (data.tasks.length > 0) {
-          this.tasksQueueSource.pushArrayData(data.tasks)
-          this.tasksQueuePage++
-          this.totalTasks = this.tasksQueueSource.totalCount()
-          if (this.totalTasks >= data.total) {
-            this.isLastTasksQueuePage = true
-          }
-          this.tasksQueueRefresh = false
-        } else {
-          AppLogger.warn(TAG, 'tasks no found in this page ' + this.tasksQueuePage)
-          this.isLastTasksQueuePage = true
-        }
-        console.debug(TAG, 'task total number: ' + data.total)
+        this.tasksQueueSource.replaceAll(data.tasks)
+        this.totalTasks = this.tasksQueueSource.totalCount()
+        this.tasksQueueTruncated = data.truncated
+        this.tasksQueueRefresh = false
+        console.debug(TAG, `task number: ${this.totalTasks}, truncated: ${data.truncated}`)
       },
       onFailure: (msg) => {
+        if (requestSeq !== this.tasksQueueRequestSeq) {
+          return
+        }
         this.tasksQueueRefresh = false
         AppLogger.error(TAG, 'user tasks get failed, msg: ' + msg)
       }
     })
   }
 
+  // 内容顶部让出 HDS 标题栏的距离；列表铺满全页、用首项占位让开，滚动时从标题栏底下穿过
+  private getContentTopInset(): number {
+    return CloudThemeToken.hdsTitleBarHeight(this.topRectHeight) + CloudThemeToken.spacingXs
+  }
+
+  // 首项占位高度：rowsGap 会再补一段间距，这里扣掉
+  private getGridTopSpacerHeight(): number {
+    return Math.max(CloudThemeToken.zero, this.getContentTopInset() - CloudThemeToken.spacingCard)
+  }
+
+  private isCurrentRefreshing(): boolean {
+    return this.selectedIndexes[CloudThemeToken.primarySegmentIndex] == CloudThemeToken.primarySegmentIndex ?
+      this.downloadRefresh : this.tasksQueueRefresh
+  }
+
+  private shouldShowRefreshHint(): boolean {
+    return this.isCurrentRefreshing() || this.refreshPullOffset > CloudThemeToken.spacingSm
+  }
+
+  private getRefreshHintTop(): number {
+    const pullDistance = this.isCurrentRefreshing() ? CloudThemeToken.refreshOffset :
+      Math.max(CloudThemeToken.zero, this.refreshPullOffset)
+    return this.getContentTopInset() + Math.max(CloudThemeToken.zero, pullDistance - CloudThemeToken.iconBoxSm) / 2
+  }
+
+  private getRefreshHintOpacity(): number {
+    if (this.isCurrentRefreshing()) {
+      return CloudThemeToken.fullOpacity
+    }
+    return Math.min(CloudThemeToken.fullOpacity,
+      Math.max(CloudThemeToken.zero, this.refreshPullOffset / CloudThemeToken.refreshOffset))
+  }
+
+  // 顶栏走 HdsNavigation 标题栏（与文件页、相册页一致）：分段按钮放 stackBuilder 居中，
+  // 「新建离线下载」用 HDS 原生菜单键，都在沉浸光感生效范围内，效果随设备档位由系统自适应。
+  // 列表铺满全页，上滑时从标题栏底下穿过、标题栏渐变出沉浸模糊
   build() {
-    CloudScaffold({
-      scrollable: false,
-      avoidTabBar: false,
-      topPadding: CloudThemeToken.pageTopPadding,
-      bottomPadding: CloudThemeToken.zero,
-      horizontalPadding: CloudThemeToken.pagePadding
-    }) {
-      this.title()
-      if (this.selectedIndexes[CloudThemeToken.primarySegmentIndex] == CloudThemeToken.primarySegmentIndex) {
-        this.offlineDownload()
+    HdsNavigation() {
+      Stack({ alignContent: Alignment.TopStart }) {
+        Column() {
+          if (this.selectedIndexes[CloudThemeToken.primarySegmentIndex] == CloudThemeToken.primarySegmentIndex) {
+            this.offlineDownload()
+          }
+          else {
+            this.tasksQueue()
+          }
+        }
+        .width('100%')
+        .height('100%')
+        .padding({
+          left: CloudThemeToken.pagePadding,
+          right: CloudThemeToken.pagePadding
+        })
+
+        if (this.shouldShowRefreshHint()) {
+          this.refreshingHintOverlay()
+        }
       }
-      else {
-        this.tasksQueue()
+      .width('100%')
+      .height('100%')
+    }
+    .width('100%')
+    .height('100%')
+    .mode(NavigationMode.Stack)
+    .hideToolBar(true)
+    .hideBackButton(true)
+    .titleMode(HdsNavigationTitleMode.MINI)
+    .titleBar({
+      content: {
+        title: {
+          mainTitle: ' '
+        },
+        menu: {
+          value: [this.getCreateMenuItem()],
+          maxCount: 1
+        },
+        stackBuilder: () => {
+          this.titleStack()
+        },
+        divider: {
+          showType: DividerShowType.OFF
+        }
+      },
+      style: {
+        // 与文件页、相册页同款：内容滚入标题栏底下时渐变出沉浸模糊
+        scrollEffectOpts: {
+          enableScrollEffect: true,
+          scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR
+        },
+        originalStyle: {
+          contentStyle: {
+            // 标题是空占位，但这里必须给：开了滚动效果后 HDS 按标题色推状态栏图标深浅，缺省会推成白色
+            titleStyle: {
+              mainTitleColor: CloudThemeToken.textPrimary
+            },
+            menuStyle: {
+              // 置透明露出 HDS 标题栏材质（效果随设备档位由系统自适应）；<26 实色
+              backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.surfaceSubtle),
+              iconColor: CloudThemeToken.textPrimary,
+              textColor: CloudThemeToken.textPrimary
+            }
+          }
+        },
+        scrollEffectStyle: {
+          contentStyle: {
+            titleStyle: {
+              mainTitleColor: CloudThemeToken.textPrimary
+            },
+            menuStyle: {
+              backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.surfaceSubtle),
+              iconColor: CloudThemeToken.textPrimary,
+              textColor: CloudThemeToken.textPrimary
+            }
+          }
+        },
+        systemMaterialEffect: {
+          materialType: hdsMaterial.MaterialType.ADAPTIVE,
+          materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE
+        }
+      },
+      padding: {
+        end: this.titleButtonInsetEnd > 0 ?
+          LengthMetrics.vp(this.titleButtonInsetEnd + CloudThemeToken.spacingCard) : undefined
+      },
+      avoidLayoutSafeArea: true,
+      enableComponentSafeArea: false
+    })
+    // 两个分段各自的列表都绑上，切到哪个就跟哪个的滚动
+    .bindToScrollable([this.scroller, this.tasksQueueScroller])
+    .bindSheet($$this.showCreateSheet, this.taskCreateSheet(), {
+      showClose: true,
+      detents: [SheetSize.FIT_CONTENT],
+      // 宽屏居中弹窗不认 detents，高度单独给成按内容，否则固定高、内容下方大片留白
+      height: SheetSize.FIT_CONTENT,
+      title: {title: $r('app.string.download_offline')},
+      backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.background),
+      systemMaterial: CloudMaterial.sheetMaterial(),
+      preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
+      width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
+      onDisappear: () => {
+        this.showCreateSheet = false
+      }
+    })
+    .backgroundColor(CloudThemeToken.background)
+  }
+
+  private getCreateMenuItem(): HdsNavigationMenuItemOptions {
+    return {
+      content: {
+        icon: $r('app.media.ic_title_plus'),
+        label: '新建离线下载',
+        action: () => {
+          this.openCreateSheet()
+        }
       }
     }
   }
@@ -314,8 +500,8 @@ export struct TabRemoteDown {
             this.aria2FinishedSource.deleteDataByItem(item)
             this.totalFinished = this.aria2FinishedSource.totalCount()
             this.getAria2Downloading()
-            this.getAria2Finished(true)
-            this.getUserTasks(true)
+            this.getAria2Finished()
+            this.getUserTasks()
             showToast($r('app.string.delete_task_success'))
           },
           onFailure: (msg) => {
@@ -348,6 +534,12 @@ export struct TabRemoteDown {
     return item.info?.gid ?? ''
   }
 
+  // 列表 key 用的任务标识：优先 gid，取不到才退回「名字 + 下标」
+  private downloadingTaskId(item: Aria2Downloading, index: number): string {
+    const gid = this.getDownloadingGid(item)
+    return gid.length > 0 ? gid : `${item.name}-${index}`
+  }
+
   cancelTaskConfirm(item: Aria2Downloading) {
     const gid = this.getDownloadingGid(item)
     if (gid.length === 0) {
@@ -363,8 +555,8 @@ export struct TabRemoteDown {
         CloudApi.cancelAria2Task(gid, {
           onSuccess: () => {
             this.getAria2Downloading()
-            this.getAria2Finished(true)
-            this.getUserTasks(true)
+            this.getAria2Finished()
+            this.getUserTasks()
             showToast($r('app.string.cancel_task_success'))
           },
           onFailure: (msg) => {
@@ -385,7 +577,7 @@ export struct TabRemoteDown {
   private notifyCancelTargetEnded(): void {
     AppLogger.info(TAG, 'cancel target already ended, refreshing lists')
     this.getAria2Downloading()
-    this.getAria2Finished(true)
+    this.getAria2Finished()
     showToastTips($r('app.string.cancel_task_already_ended'), ToastType.Info)
   }
 
@@ -430,40 +622,38 @@ export struct TabRemoteDown {
   @Builder taskCreateSheet() {
     Aria2Create({onFinished: () => {
       this.getAria2Downloading()
-      this.getAria2Finished(true)
+      this.getAria2Finished()
       this.closeCreateSheet()
     }})
   }
 
-  @Builder title() {
-    Stack({alignContent: Alignment.End}) {
-      Row() {
-        SegmentButton({ options: this.selectCapsuleOptions, selectedIndexes: $selectedIndexes })
-          .width(CloudThemeToken.filesSegmentWidth)
-      }
-      .width('100%')
-      .justifyContent(FlexAlign.Center)
-
-      CloudActionButton({
-        icon: $r('app.media.ic_plus'),
-        onAction: () => {
-          this.openCreateSheet()
-        }
-      })
-      .bindSheet($$this.showCreateSheet, this.taskCreateSheet(), {
-        showClose: true,
-        detents: [SheetSize.FIT_CONTENT],
-        title: {title: $r('app.string.download_offline')},
-        backgroundColor: CloudThemeToken.background,
-        preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
-        width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
-        onDisappear: () => {
-          this.showCreateSheet = false
-        }
-      })
+  // 标题栏 stackBuilder：分段按钮居中。左右对称让出 HDS 菜单键（及 2in1 窗口三键）的宽度，
+  // 分段按钮仍在页面正中、也不盖住菜单键抢点击；两侧空白作为 2in1 窗口拖动区（不挂整行，免得点分段按钮也拖窗口）
+  @Builder titleStack() {
+    Row() {
+      Blank().layoutWeight(1).height('100%')
+        .onTouch((event: TouchEvent) => {
+          WindowMover.onTouch(event)
+        })
+      SegmentButton({ options: this.selectCapsuleOptions, selectedIndexes: $selectedIndexes })
+        .width(CloudThemeToken.filesSegmentWidth)
+      Blank().layoutWeight(1).height('100%')
+        .onTouch((event: TouchEvent) => {
+          WindowMover.onTouch(event)
+        })
     }
     .width('100%')
-    .height(CloudThemeToken.iconBoxLg)
+    .height('100%')
+    .padding({
+      left: this.getTitleStackSidePadding(),
+      right: this.getTitleStackSidePadding()
+    })
+    .alignItems(VerticalAlign.Center)
+    .justifyContent(FlexAlign.Center)
+  }
+
+  private getTitleStackSidePadding(): number {
+    return CloudThemeToken.filesTitleHorizontalPadding + CloudThemeToken.rowHeight5xl + this.titleButtonInsetEnd
   }
 
   getDownloadLength(files: Aria2Files[]) {
@@ -718,11 +908,14 @@ export struct TabRemoteDown {
         this.noTask($r('app.string.no_download_task'))
       }
     } else {
+      // key 要唯一且随进度变化：普通对象的条目 key 不变就不会重绘，进度会停在第一次的值；
+      // 只用「名字 + 下标」时，同名任务在前面插入 / 移除后还会串到别的任务上
       ForEach(this.aria2Downloading, (item: Aria2Downloading, index) => {
         GridItem(){
           this.downloadingItem(item)
         }
-      }, (item: Aria2Downloading, index:number) => item.name + index)
+      }, (item: Aria2Downloading, index: number) =>
+        `${this.downloadingTaskId(item, index)}-${item.status}-${item.downloaded}-${item.total}-${item.speed}`)
     }
   }
 
@@ -732,26 +925,122 @@ export struct TabRemoteDown {
         this.noTask($r('app.string.no_finished_task'))
       }
     } else {
+      // 用任务 id 做 key：「名字 + 下标」在同名任务前面插入新任务后会撞上旧 key，
+      // 条目被原样复用，显示成别的任务的保存路径
       LazyForEach(this.aria2FinishedSource, (item: Aria2Finished, index) => {
         GridItem() {
           this.finishedItem(index, item)
         }
-      }, (item: Aria2Finished, index:number) => item.name + index)
+      }, (item: Aria2Finished, index: number) => item.gid.length > 0 ? item.gid : `${item.name}-${index}`)
+      this.listEndFooter(false)
     }
   }
 
+  // 到底提示的文案：一共多少条；超过上限时说明更早的没拉。
+  // 条数在方法里直接读状态——当成 @Builder 参数按值传进去不会随刷新更新
+  private getListEndText(isTaskQueue: boolean): string {
+    const truncated = isTaskQueue ? this.tasksQueueTruncated : this.finishedTruncated
+    if (truncated) {
+      return `仅显示最近 ${Constant.TASK_LIST_MAX_ITEMS} 条`
+    }
+    return `已显示全部 ${isTaskQueue ? this.totalTasks : this.totalFinished} 条`
+  }
+
+  @Builder listEndLine() {
+    Row()
+      .width(CloudThemeToken.aria2ListEndLineWidth)
+      .height(CloudThemeToken.lineWidth)
+      .backgroundColor(CloudThemeToken.line)
+  }
+
+  // 列表一次拉全，末尾告诉用户已经到底
+  @Builder listEndFooter(isTaskQueue: boolean) {
+    GridItem() {
+      Row({ space: CloudThemeToken.spacingXl }) {
+        this.listEndLine()
+        Text(this.getListEndText(isTaskQueue))
+          .fontSize(CloudThemeToken.textSizeSmall)
+          .fontColor(CloudThemeToken.textSecondary)
+        this.listEndLine()
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.Center)
+      .alignItems(VerticalAlign.Center)
+      .padding({ top: CloudThemeToken.spacingSm, bottom: CloudThemeToken.spacingSm })
+    }
+    .selectable(false)
+  }
+
+  // 首项占位：让列表从标题栏下方开始，滚动时可从标题栏底下穿过
+  @Builder gridTopSpacer() {
+    GridItem() {
+      Row().height(this.getGridTopSpacerHeight())
+    }
+    .selectable(false)
+  }
+
+  // 末尾占位：给悬浮 Tab 栏让位（同文件页）。不能用 Grid 的 bottom padding：
+  // Grid 只把 padding 以内当可见区，卡片要整张越过那条线才画出来，滚动时一张张蹦出来
+  @Builder gridBottomSpacer() {
+    GridItem() {
+      Row().height(Math.max(CloudThemeToken.zero,
+        this.tabBarHeight + CloudThemeToken.tabContentBottomGap - CloudThemeToken.spacingCard))
+    }
+    .selectable(false)
+  }
+
+  // 系统刷新指示器画在 Refresh 顶部、会被标题栏挡住，隐藏掉，改在标题栏下方单独画（同文件页）
+  @Builder hiddenRefreshHint() {
+    Column()
+      .width(CloudThemeToken.zero)
+      .height(CloudThemeToken.zero)
+      .opacity(CloudThemeToken.zero)
+  }
+
+  @Builder refreshingHintOverlay() {
+    Column() {
+      Row({ space: CloudThemeToken.spacingXl }) {
+        LoadingProgress()
+          .width(CloudThemeToken.iconLg)
+          .height(CloudThemeToken.iconLg)
+          .color(CloudThemeToken.primary)
+        Text('正在刷新')
+          .fontSize(CloudThemeToken.textSizeSmallPlus)
+          .fontColor(CloudThemeToken.textPrimary)
+      }
+      .height(CloudThemeToken.iconBoxSm)
+      .padding({ left: CloudThemeToken.spacingPanel, right: CloudThemeToken.spacingPage })
+      .borderRadius(CloudThemeToken.controlRadiusRoundMd)
+      .backgroundColor(CloudMaterial.cardBackground(CloudThemeToken.surface))
+      .shadow({
+        radius: CloudThemeToken.refreshShadowRadius,
+        color: CloudThemeToken.refreshShadow,
+        offsetY: CloudThemeToken.refreshShadowOffsetY
+      })
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ top: this.getRefreshHintTop() })
+    .alignItems(HorizontalAlign.Center)
+    .justifyContent(FlexAlign.Start)
+    .opacity(this.getRefreshHintOpacity())
+    .hitTestBehavior(HitTestMode.None)
+  }
+
   @Builder offlineDownload() {
-    Refresh({refreshing: $$this.downloadRefresh}) {
+    Refresh({ refreshing: $$this.downloadRefresh, builder: this.hiddenRefreshHint }) {
       Grid(this.scroller) {
+        this.gridTopSpacer()
         this.downloading()
         GridItem() {
           Row().height(CloudThemeToken.spacingCard)
         }
         this.finished()
+        this.gridBottomSpacer()
       }
       .width('100%')
       .height('100%')
-      .padding({ bottom: this.tabBarHeight + CloudThemeToken.tabContentBottomGap })
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring, {alwaysEnabled: true})
       .columnsTemplate(CloudThemeToken.singleColumnTemplate)
@@ -760,18 +1049,14 @@ export struct TabRemoteDown {
       .columnsGap(CloudThemeToken.spacingCard)
       .rowsGap(CloudThemeToken.spacingCard)
       .animation({duration: CloudThemeToken.defaultAnimationDuration})
-      .onReachEnd(() => {
-        if (!this.isLastFinishedPage) {
-          this.getAria2Finished(false)
-        } else {
-          AppLogger.warn(TAG, 'last finished page！！！')
-        }
-      })
       .bindSheet($$this.showTaskDetailSheet, this.taskDetailSheet(this.currentFinishedIndex, this.currentFinishedDetail), {
-        detents: CloudThemeToken.sheetDetentsForWidth(this.sheetLayoutWidth, SheetSize.FIT_CONTENT),
+        detents: [SheetSize.FIT_CONTENT],
+        // 宽屏居中弹窗不认 detents，高度单独给成按内容
+        height: SheetSize.FIT_CONTENT,
         title: { title: '下载详情' },
         showClose: true,
-        backgroundColor: CloudThemeToken.background,
+        backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.background),
+        systemMaterial: CloudMaterial.sheetMaterial(),
         preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
         width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
         onDisappear: () => {
@@ -782,15 +1067,19 @@ export struct TabRemoteDown {
     .layoutWeight(1)
     .refreshOffset(CloudThemeToken.refreshOffset)
     .pullToRefresh(true)
+    .onOffsetChange((offset: number) => {
+      this.refreshPullOffset = Math.max(CloudThemeToken.zero, offset)
+    })
     .onRefreshing(() => {
       this.getAria2Downloading();
-      this.getAria2Finished(true);
+      this.getAria2Finished();
     })
   }
 
   @Builder tasksQueue() {
-    Refresh({refreshing: $$this.tasksQueueRefresh}) {
+    Refresh({ refreshing: $$this.tasksQueueRefresh, builder: this.hiddenRefreshHint }) {
       Grid(this.tasksQueueScroller) {
+        this.gridTopSpacer()
         if (this.totalTasks == 0) {
           GridItem() {
             this.noTask($r('app.string.no_task_queue'))
@@ -800,12 +1089,13 @@ export struct TabRemoteDown {
             GridItem() {
               this.taskQueueItem(item)
             }
-          }, (item: UserTask, index:number) => (item.id ?? item.create_date) + index)
+          }, (item: UserTask, index:number) => (item.id.length > 0 ? item.id : item.create_date) + index)
+          this.listEndFooter(true)
         }
+        this.gridBottomSpacer()
       }
       .width('100%')
       .height('100%')
-      .padding({ bottom: this.tabBarHeight + CloudThemeToken.tabContentBottomGap })
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring, {alwaysEnabled: true})
       .columnsTemplate(CloudThemeToken.singleColumnTemplate)
@@ -813,114 +1103,174 @@ export struct TabRemoteDown {
       .cachedCount(CloudThemeToken.compactListCachedCount)
       .columnsGap(CloudThemeToken.spacingCard)
       .rowsGap(CloudThemeToken.spacingCard)
-      .onReachEnd(() => {
-        if (!this.isLastTasksQueuePage) {
-          this.getUserTasks(false)
-        } else {
-          AppLogger.warn(TAG, 'last task queue page！！！')
+      .bindSheet($$this.showQueueTaskSheet, this.queueTaskDetailSheet(), {
+        detents: [SheetSize.FIT_CONTENT],
+        // 宽屏居中弹窗不认 detents，高度单独给成按内容
+        height: SheetSize.FIT_CONTENT,
+        title: { title: '任务详情' },
+        showClose: true,
+        backgroundColor: CloudMaterial.materialSurface(CloudThemeToken.background),
+        systemMaterial: CloudMaterial.sheetMaterial(),
+        preferType: CloudThemeToken.sheetTypeForWidth(this.sheetLayoutWidth),
+        width: CloudThemeToken.sheetWidthForWidth(this.sheetLayoutWidth),
+        onDisappear: () => {
+          this.showQueueTaskSheet = false
         }
       })
     }
     .layoutWeight(1)
     .refreshOffset(CloudThemeToken.refreshOffset)
     .pullToRefresh(true)
-    .onRefreshing(() => {
-      this.getUserTasks(true);
+    .onOffsetChange((offset: number) => {
+      this.refreshPullOffset = Math.max(CloudThemeToken.zero, offset)
     })
+    .onRefreshing(() => {
+      this.getUserTasks();
+    })
+  }
+
+  @Builder queueTaskDetailSheet() {
+    if (this.currentQueueTask) {
+      TaskQueueDetail({ task: this.currentQueueTask })
+    }
   }
 
   @Builder taskQueueItem(task: UserTask) {
     Row({ space: CloudThemeToken.spacingSection }) {
-      Column({ space: CloudThemeToken.spacingXl }) {
-        Row({ space: CloudThemeToken.spacingXl }) {
-          Image($r('app.media.ic_calendar'))
-            .width(CloudThemeToken.iconXs)
-            .height(CloudThemeToken.iconXs)
-            .fillColor(CloudThemeToken.textSecondary)
-          Text(DateFormatUtil.format(new Date(task.create_date), 'yyyy-MM-dd'))
-            .fontSize(CloudThemeToken.textSizeSmall)
-            .fontColor(CloudThemeToken.textSecondary)
-        }
+      Stack() {
+        SymbolGlyph(this.getTaskIcon(task.kind))
+          .fontSize(CloudThemeToken.icon2xl)
+          .fontColor([CloudThemeToken.textPrimary])
+      }
+      .width(CloudThemeToken.iconBoxLg)
+      .height(CloudThemeToken.iconBoxLg)
+      .borderRadius(CloudThemeToken.controlRadiusMd)
+      .backgroundColor(CloudThemeToken.surfaceSubtle)
 
-        Text(this.getTaskName(task.name))
-          .fontSize(CloudThemeToken.textSizeLarge)
-          .fontWeight(FontWeight.Medium)
+      Column({ space: CloudThemeToken.spacingSm }) {
+        Row({ space: CloudThemeToken.spacingXl }) {
+          Text(TaskQueueText.kind(task.kind))
+            .fontSize(CloudThemeToken.textSizeLarge)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(CloudThemeToken.textPrimary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          Text(TaskQueueText.status(task))
+            .fontSize(CloudThemeToken.textSizeSmall)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.getTaskStatusColor(task.status))
+            .backgroundColor(this.getTaskStatusBackground(task.status))
+            .height(CloudThemeToken.aria2TaskChipHeight)
+            .padding({ left: CloudThemeToken.spacingXl, right: CloudThemeToken.spacingXl })
+            .borderRadius(CloudThemeToken.controlRadiusMd)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        if (task.src.length > 0 || task.dst.length > 0) {
+          Text() {
+            Span(TaskQueueText.source(task))
+            if (task.src.length > 0 && task.dst.length > 0) {
+              Span(' → ').fontColor(CloudThemeToken.textSecondary)
+            }
+            Span(task.dst)
+          }
+          .fontSize(CloudThemeToken.textSizeSmallPlus)
           .fontColor(CloudThemeToken.textPrimary)
           .maxLines(1)
-          .textOverflow({overflow: TextOverflow.Ellipsis})
-
-        Progress({value: task.progress, total: CloudThemeToken.percentageFull, type: ProgressType.Capsule})
-          .width('100%')
-          .height(CloudThemeToken.thinProgressHeight)
-          .color(task.status == Aria2Status.FINISHED ? CloudThemeToken.success : CloudThemeToken.danger)
-          .backgroundColor(CloudThemeToken.surfaceSubtle)
-
-        Row({ space: CloudThemeToken.spacingXl }) {
-          Image(task.status == Aria2Status.FINISHED ?
-            $r('app.media.ic_checkmark_circle_fill') : $r('app.media.ic_xmark_circle_fill'))
-              .width(CloudThemeToken.iconXs)
-              .height(CloudThemeToken.iconXs)
-              .fillColor(task.status == Aria2Status.FINISHED ? CloudThemeToken.success : CloudThemeToken.danger)
-
-          Text($r('app.string.last_progress'))
-            .fontSize(CloudThemeToken.textSizeSmall)
-            .fontColor(CloudThemeToken.textSecondary)
-
-          Text(`${task.progress}%`)
-            .fontSize(CloudThemeToken.textSizeSmall)
-            .fontColor(CloudThemeToken.textSecondary)
-
-          Text(task.status == Aria2Status.FINISHED ?
-            $r("app.string.finished") : $r("app.string.failed"))
-            .fontSize(CloudThemeToken.textSizeSmall)
-            .fontColor(CloudThemeToken.textSecondary)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        } else if (TaskQueueText.progress(task).length > 0) {
+          Text(TaskQueueText.progress(task))
+            .fontSize(CloudThemeToken.textSizeSmallPlus)
+            .fontColor(CloudThemeToken.textPrimary)
+            .maxLines(1)
         }
 
-        if (task.status != Aria2Status.FINISHED) {
-          Row({ space: CloudThemeToken.spacingSm }) {
-            Image($r('app.media.ic_info_circle'))
-              .width(CloudThemeToken.iconXs)
-              .height(CloudThemeToken.iconXs)
-              .fillColor(CloudThemeToken.textSecondary)
+        Text(this.getTaskMetaText(task))
+          .fontSize(CloudThemeToken.textSizeSmall)
+          .fontColor(CloudThemeToken.textSecondary)
 
-            Text(this.getErrorInfo(task.error))
-              .fontSize(CloudThemeToken.textSizeSmall)
-              .fontColor(CloudThemeToken.danger)
-              .maxLines(2)
-              .textOverflow({overflow: TextOverflow.Ellipsis})
-              .layoutWeight(1)
-          }
+        if (task.failed > 0) {
+          Text(TaskQueueText.failedObjects(task))
+            .fontSize(CloudThemeToken.textSizeSmall)
+            .fontColor(CloudThemeToken.warning)
+        }
+
+        if (task.status === TASK_STATUS_ERROR) {
+          Text(TaskQueueText.error(task))
+            .fontSize(CloudThemeToken.textSizeSmall)
+            .fontColor(CloudThemeToken.danger)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }
-      .alignItems(HorizontalAlign.Start)
-      .justifyContent(FlexAlign.Center)
       .layoutWeight(1)
-
-      Image($r('app.media.ic_task_circle'))
-        .width(CloudThemeToken.iconBoxLg)
-        .height(CloudThemeToken.iconBoxLg)
-        .fillColor(task.status == Aria2Status.FINISHED ? CloudThemeToken.success : CloudThemeToken.danger)
+      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
-    .constraintSize({ minHeight: CloudThemeToken.cardHeight3xl })
-    .alignItems(VerticalAlign.Center)
-    .justifyContent(FlexAlign.SpaceBetween)
+    .alignItems(VerticalAlign.Top)
     .borderRadius(CloudThemeToken.cardRadius)
     .padding(CloudThemeToken.spacingSection)
     .backgroundColor(CloudThemeToken.surface)
+    .onClick(() => {
+      this.currentQueueTask = task
+      this.showQueueTaskSheet = true
+    })
   }
 
-  getErrorInfo(errorJson: string) {
-    if (!errorJson || errorJson.trim().length === 0) {
-      return '任务执行失败'
+  private getTaskIcon(kind: string): Resource {
+    switch (kind) {
+      case 'compress':
+        return $r('sys.symbol.doc_zipper')
+      case 'extract':
+        return $r('sys.symbol.decompress')
+      case 'import':
+      case 'transfer':
+        return $r('sys.symbol.square_and_arrow_down')
+      case 'relocate':
+        return $r('sys.symbol.externaldrive')
+      case 'recycle':
+        return $r('sys.symbol.trash')
+      default:
+        return $r('sys.symbol.archivebox')
     }
+  }
 
-    try {
-      let error: TaskError = JSON.parse(errorJson)
-      return `${error.msg}:${error.error}`
-    } catch (e) {
-      return errorJson
+  private getTaskStatusColor(status: string): ResourceColor {
+    switch (status) {
+      case TASK_STATUS_PROCESSING:
+        return CloudThemeToken.primary
+      case TASK_STATUS_COMPLETED:
+        return CloudThemeToken.success
+      case TASK_STATUS_ERROR:
+        return CloudThemeToken.danger
+      default:
+        return CloudThemeToken.textSecondary
     }
+  }
+
+  private getTaskStatusBackground(status: string): ResourceColor {
+    switch (status) {
+      case TASK_STATUS_PROCESSING:
+        return CloudThemeToken.primarySoft
+      case TASK_STATUS_COMPLETED:
+        return CloudThemeToken.successSoft
+      case TASK_STATUS_ERROR:
+        return CloudThemeToken.dangerSoft
+      default:
+        return CloudThemeToken.surfaceSubtle
+    }
+  }
+
+  private getTaskMetaText(task: UserTask): string {
+    const created = new Date(task.create_date)
+    const now = new Date()
+    const isToday = created.getFullYear() === now.getFullYear() && created.getMonth() === now.getMonth() &&
+      created.getDate() === now.getDate()
+    const time = isToday ? `今天 ${DateFormatUtil.format(created, 'HH:mm')}` :
+      DateFormatUtil.format(created, 'yyyy-MM-dd HH:mm')
+    return task.duration > 0 ? `${time} · 耗时 ${TaskQueueText.duration(task.duration)}` : time
   }
 
   private openCreateSheet(): void {

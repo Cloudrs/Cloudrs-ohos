@@ -1,9 +1,10 @@
 import { abilityAccessCtrl, common, PermissionRequestResult, Permissions } from '@kit.AbilityKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, SuppressWarnings, SuppressWarningsType } from '@kit.BasicServicesKit';
 import { connection, http } from '@kit.NetworkKit';
 import { dataSharePredicates } from '@kit.ArkData';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { image } from '@kit.ImageKit';
+import { curves } from '@kit.ArkUI';
 import Constant from '../../model/Constant';
 import {
   PhotoBackupItem,
@@ -15,10 +16,12 @@ import {
 import { CloudApi, FileLockConflict } from '../../model/net/CloudApi';
 import UserPreferences from '../../model/UserPreferences';
 import AppLogger from '../../utils/AppLogger';
+import { WindowMover } from '../../utils/WindowMover';
 import { showToast } from '../../utils/ToastUtil';
 import { CloudBreakpoint, CloudThemeToken } from '../../model/CloudTheme';
+import { CloudMaterial } from '../../model/CloudMaterial';
 import { EmptyState } from '../../components/EmptyState';
-import { CloudIconButton } from '../../components/CloudIconButton';
+import { TitleControlButton } from '../../components/TitleControlButton';
 import { FileSystemUtil } from '../../utils/FileSystemUtil';
 import { NetworkStateUtil } from '../../utils/NetworkStateUtil';
 import { DirectoryInfo, ObjectInfo } from '../../model/net/ApiTypes';
@@ -35,6 +38,7 @@ import PhotoBackupBackgroundTask, {
 } from '../../utils/PhotoBackupBackgroundTask';
 import { PhotoLocalPreviewParam, ImagePreview } from '../../model/Params';
 import { CloudRouter } from '../../utils/CloudRouter';
+import { GripSide, HoldingHandUtil } from '../../utils/HoldingHandUtil';
 import {
   HdsNavigation, HdsNavigationTitleMode, ScrollEffectType, DividerShowType, hdsMaterial
 } from '@kit.UIDesignKit';
@@ -54,10 +58,15 @@ function toMillis(value: number): number {
   return value > 0 && value < SECONDS_TO_MS_THRESHOLD ? value * 1000 : value;
 }
 
-// Left-center frosted capsule for switching the 时间 / 相册 grouping.
+// Vertically centered frosted capsule for switching the 时间 / 相册 grouping;
+// sits on the right by default, follows the holding hand when 智感握姿 is on.
 const SWITCHER_ITEM_SIZE: number = 44;
 const SWITCHER_PADDING: number = 4;
 const SWITCHER_GAP: number = 4;
+const SWITCHER_WIDTH: number = SWITCHER_ITEM_SIZE + SWITCHER_PADDING * 2;
+// 换边：弹簧曲线横向滑过去，略带回弹；中途握姿再变时弹簧从当前位置直接转向
+const GRIP_SLIDE_RESPONSE: number = 0.45;
+const GRIP_SLIDE_DAMPING: number = 0.8;
 // 网络/设置/扫描事件后，自动备份评估的防抖间隔（合并短时间内的多次网络事件）。
 const AUTO_BACKUP_DEBOUNCE_MS: number = 1500;
 // 相册激活时远端目录对账的最小间隔：一次对账 = 一次目录列表请求，
@@ -92,8 +101,18 @@ export struct TabPictures {
   @StorageProp(Constant.TAB_BAR_HEIGHT) tabBarHeight: number = 0
   @StorageProp(Constant.WINDOW_WIDTH_VP) sheetLayoutWidth: number = 0
   @StorageProp(Constant.SIDEBAR_VISIBLE) sidebarVisible: boolean = true
+  // 2in1 窗口三键浮在右上角，标题行右侧给它让位；其它设备为 0
+  @StorageProp(Constant.TITLE_BUTTON_INSET_END) titleButtonInsetEnd: number = 0
   @Watch('onForegroundTickChanged')
   @StorageProp(Constant.APP_FOREGROUND_TICK) foregroundTick: number = 0;
+  // 智感握姿只在「相册可见 + 前台 + 开关打开」时订阅，任一不满足即退订省电
+  @StorageProp(Constant.APP_IN_FOREGROUND) @Watch('syncHoldingHand') appInForeground: boolean = true;
+  @StorageProp(Constant.SMART_GRIP_ENABLED) @Watch('syncHoldingHand') smartGripEnabled: boolean = true;
+  // 默认在右侧（与文件页上传按钮一致），智感握姿识别到左手时换到左侧
+  @State switcherSide: GripSide = GripSide.RIGHT;
+  // 胶囊所在容器宽度，换到左侧时据此算横移距离
+  @State switcherAreaWidth: number = 0;
+  private readonly onGripSide = (side: GripSide): void => { this.moveSwitcher(side); };
   @State settingsEnabled: boolean = false;
   @State settingsRemotePath: string = '/Photos/Camera';
   @State settingsWifiOnly: boolean = true;
@@ -191,6 +210,8 @@ export struct TabPictures {
     this.scheduleActiveAutoScan();
     this.syncMediaChangeRegistration();
     this.registerNetworkListener();
+    HoldingHandUtil.mirrorEnabled();
+    this.syncHoldingHand();
     // 解析数千条记录 + 建组较重，推到下一拍执行，避免阻塞 app 启动帧、导致刚进应用切页卡顿。
     // 相册非默认 Tab，启动时不可见；setTimeout(0) 在用户手动点击切页前即完成加载，无感知。
     this.deferredLoadTimer = setTimeout(() => {
@@ -266,6 +287,7 @@ export struct TabPictures {
     this.clearStalePhotoRefreshTimer();
     this.unregisterMediaChange();
     this.unregisterNetworkListener();
+    HoldingHandUtil.stop(this.onGripSide);
     this.clearAutoBackupTimer();
     this.stopCompletedPreviewFlush();
     this.flushDoneIdsSave();
@@ -283,6 +305,7 @@ export struct TabPictures {
   }
 
   onActiveStateChanged(): void {
+    this.syncHoldingHand();
     if (!this.isActive) {
       this.clearAutoScanTimer();
       this.clearBackupGridRefresh();
@@ -3124,19 +3147,33 @@ export struct TabPictures {
         .fontWeight(FontWeight.Bold)
         .fontColor(CloudThemeToken.textPrimary)
         .maxLines(1)
+        .onTouch((event: TouchEvent) => {
+          WindowMover.onTouch(event)
+        })
+      this.backupStatusPill()
+      // 标题与按钮之间的空白作为 2in1 窗口拖动区（不挂整行，免得按按钮也拖窗口）
       Blank().layoutWeight(1)
-      CloudIconButton({
-        icon: $r('app.media.ic_chevron_down'),
-        iconColor: CloudThemeToken.textPrimary,
-        onAction: () => { this.toggleDrawer(); }
-      })
-        .rotate({ angle: this.drawerOpen ? 180 : 0 })
+        .height('100%')
+        .onTouch((event: TouchEvent) => {
+          WindowMover.onTouch(event)
+        })
+      // 与 HDS 标题栏菜单键同款（TitleControlButton），和其它页标题栏按钮观感一致；
+      // 身处 HdsNavigation 标题栏，在沉浸光感生效范围内
+      Column() {
+        TitleControlButton({
+          icon: $r('app.media.ic_title_chevron_down'),
+          label: this.drawerOpen ? '收起相册列表' : '展开相册列表',
+          inTitleBar: true,
+          onAction: () => { this.toggleDrawer(); }
+        })
+      }
+      .rotate({ angle: this.drawerOpen ? 180 : 0 })
     }
     .width('100%')
     .height('100%')
     .padding({
       left: this.getPicturesTitleLeftPadding(),
-      right: CloudThemeToken.filesTitleHorizontalPadding
+      right: CloudThemeToken.filesTitleHorizontalPadding + this.titleButtonInsetEnd
     })
     .alignItems(VerticalAlign.Center)
   }
@@ -3170,55 +3207,143 @@ export struct TabPictures {
 
 
   /**
+   * 在相册页直接开关备份：与「我的 - 相册备份」写同一份设置，
+   * 本页经 PHOTO_BACKUP_REVISION_KEY 监听到变化后自动扫描/取消，「我的」页状态文字也随之同步。
+   */
+  private setBackupEnabled(enabled: boolean): void {
+    const settings: PhotoBackupSettings = PhotoBackupSettingsStore.load();
+    if (settings.enabled === enabled) {
+      return;
+    }
+    settings.enabled = enabled;
+    PhotoBackupSettingsStore.save(settings);
+  }
+
+  /** 标题旁胶囊的短状态文案：未开启时引导开启，开启后显示备份进度/状态，点它展开 ↓ 卡片看详情。 */
+  private getBackupPillText(): string {
+    if (!this.getSettingsEnabled()) {
+      return '未备份';
+    }
+    if (!this.hasBackupPath()) {
+      return '未设路径';
+    }
+    switch (this.backupState) {
+      case PhotoBackupState.BACKING_UP:
+        return `备份中 ${Math.floor(this.completedPhotoCount * 100 / Math.max(this.localPhotoCount, 1))}%`;
+      case PhotoBackupState.SCANNING:
+        return '扫描中';
+      case PhotoBackupState.PAUSED:
+        return '已暂停';
+      case PhotoBackupState.WAITING_NETWORK:
+        return this.getSettingsWifiOnly() ? '等待 Wi-Fi' : '等待网络';
+      case PhotoBackupState.WAITING_SYSTEM:
+        return '已中断';
+      default:
+        break;
+    }
+    if (this.failedPhotoCount > 0) {
+      return `${this.failedPhotoCount} 张失败`;
+    }
+    return this.completedPhotoCount >= this.localPhotoCount ? '已备份' : `待备份 ${this.localPhotoCount - this.completedPhotoCount}`;
+  }
+
+  // 状态点颜色：已全部备份为绿，未开启/有待办/异常为橙
+  private getBackupPillDotColor(): ResourceColor {
+    if (this.getSettingsEnabled() && this.failedPhotoCount === 0 &&
+      this.completedPhotoCount >= this.localPhotoCount && this.backupState !== PhotoBackupState.PAUSED) {
+      return CloudThemeToken.success;
+    }
+    return CloudThemeToken.warning;
+  }
+
+  /**
+   * 「相册」标题旁的备份状态胶囊（替代原整行提示卡，不占内容区）：
+   * 未开启显示「● 未备份 开启」，点击直接开启；开启后显示进度环/状态点 + 短状态，点击展开 ↓ 卡片。
+   * 玻璃材质与时间/相册切换胶囊同款（panelMaterial）。
+   */
+  // systemMaterial 的版本守卫在 CloudMaterial 内部，编译器看不见，故在此屏蔽兼容性告警
+  @SuppressWarnings({ rules: [SuppressWarningsType.COMPATIBILITY] })
+  @Builder backupStatusPill() {
+    Row({ space: CloudThemeToken.spacingSm }) {
+      if (this.getSettingsEnabled() && this.isBackupRunning()) {
+        Progress({ value: this.completedPhotoCount, total: Math.max(this.localPhotoCount, 1), type: ProgressType.Ring })
+          .width(CloudThemeToken.iconSm)
+          .height(CloudThemeToken.iconSm)
+          .color(CloudThemeToken.primary)
+          .style({ strokeWidth: CloudThemeToken.backupPillRingStroke })
+          .focusable(false)
+          .hitTestBehavior(HitTestMode.None)
+      } else {
+        Circle()
+          .width(CloudThemeToken.backupPillDotSize)
+          .height(CloudThemeToken.backupPillDotSize)
+          .fill(this.getBackupPillDotColor())
+      }
+      Text(this.getBackupPillText())
+        .fontSize(CloudThemeToken.textSizeSmall)
+        .fontColor(CloudThemeToken.textSecondary)
+        .maxLines(1)
+      if (!this.getSettingsEnabled()) {
+        Text('开启')
+          .fontSize(CloudThemeToken.textSizeSmall)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(CloudThemeToken.primary)
+      }
+    }
+    .height(CloudThemeToken.backupPillHeight)
+    .padding({ left: CloudThemeToken.spacingCard, right: CloudThemeToken.spacingCard })
+    .margin({ left: CloudThemeToken.spacingCard })
+    .borderRadius(CloudThemeToken.backupPillHeight / CloudThemeToken.halfDivisor)
+    .clip(true)
+    .alignItems(VerticalAlign.Center)
+    // 标题栏里的文字胶囊（在沉浸光感生效范围内）：灰色薄底 + 手写模糊兜可读，材质叠加光感
+    .backgroundColor('rgba(120, 120, 128, 0.22)')
+    .backdropBlur(18)
+    .systemMaterial(CloudMaterial.panelMaterial())
+    .hoverEffect(HoverEffect.Highlight)
+    .clickEffect({ level: ClickEffectLevel.LIGHT })
+    .accessibilityText(this.getSettingsEnabled() ? `相册备份：${this.getBackupPillText()}` : '开启相册备份')
+    .onClick(() => {
+      if (!this.getSettingsEnabled()) {
+        this.setBackupEnabled(true);
+      } else {
+        this.toggleDrawer();
+      }
+    })
+  }
+
+  /**
    * Backup-status drawer inlined here (not a child component) so the live counts
    * read directly from @State — child @Prop bindings were not refreshing mid-backup.
    */
   @Builder drawerCard() {
     Column({ space: CloudThemeToken.spacingSection }) {
-      if (!this.getSettingsEnabled()) {
-        Row() {
-          Text('备份已关闭')
+      // 开关常驻顶部：未开启时直接在这里打开，不必再去「我的」页
+      Row({ space: CloudThemeToken.spacingSection }) {
+        Column({ space: CloudThemeToken.spacingXs }) {
+          Text('相册备份')
             .fontSize(CloudThemeToken.textSizeBody)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(CloudThemeToken.textPrimary)
+          Text(this.getSettingsEnabled() ?
+            `${this.getStatusText()} · 已备份 ${this.completedPhotoCount} / ${this.localPhotoCount}` :
+            '自动把本机照片备份到云端')
+            .fontSize(CloudThemeToken.textSizeSmall)
             .fontColor(CloudThemeToken.textSecondary)
-            .layoutWeight(1)
-          Button('去开启')
-            .fontSize(CloudThemeToken.textSizeSmallPlus)
-            .height(CloudThemeToken.rowHeightSm)
-            .onClick(() => { showToast('请在「我的 - 相册备份」中开启备份'); })
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-      } else {
-        Row() {
-          Column({ space: CloudThemeToken.spacingXs }) {
-            Text(this.getStatusText())
-              .fontSize(CloudThemeToken.textSizeBody)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(CloudThemeToken.textPrimary)
-            Text(`已备份 ${this.completedPhotoCount} / ${this.localPhotoCount}`)
-              .fontSize(CloudThemeToken.textSizeSmall)
-              .fontColor(CloudThemeToken.textSecondary)
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
 
-          if (this.isBackupRunning() || this.backupState === PhotoBackupState.PAUSED) {
-            Button(this.backupState === PhotoBackupState.PAUSED ? '继续' : '暂停')
-              .fontSize(CloudThemeToken.textSizeSmallPlus)
-              .height(CloudThemeToken.rowHeightSm)
-              .backgroundColor(CloudThemeToken.surface)
-              .fontColor(CloudThemeToken.primary)
-              .onClick(() => { this.isBackupRunning() ? this.pauseBackup() : this.startBackup(); })
-          } else {
-            Button('立即备份')
-              .fontSize(CloudThemeToken.textSizeSmallPlus)
-              .height(CloudThemeToken.rowHeightSm)
-              .onClick(() => { this.startBackup(); })
-          }
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
+        Toggle({ type: ToggleType.Switch, isOn: this.getSettingsEnabled() })
+          .selectedColor(CloudThemeToken.primary)
+          .onChange((isOn: boolean) => { this.setBackupEnabled(isOn); })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
 
+      if (this.getSettingsEnabled()) {
         Progress({ value: this.completedPhotoCount, total: Math.max(this.localPhotoCount, 1), type: ProgressType.Capsule })
           .width('100%')
           .height(CloudThemeToken.storageProgressHeight)
@@ -3260,9 +3385,25 @@ export struct TabPictures {
           .onClick(() => {
             if (this.failedPhotoCount > 0) { this.retryFailedPhotos(); }
           })
+
+          Blank()
+
+          if (this.isBackupRunning() || this.backupState === PhotoBackupState.PAUSED) {
+            Button(this.backupState === PhotoBackupState.PAUSED ? '继续' : '暂停')
+              .fontSize(CloudThemeToken.textSizeSmallPlus)
+              .height(CloudThemeToken.rowHeightSm)
+              .backgroundColor(CloudThemeToken.surface)
+              .fontColor(CloudThemeToken.primary)
+              .onClick(() => { this.isBackupRunning() ? this.pauseBackup() : this.startBackup(); })
+          } else {
+            Button('立即备份')
+              .fontSize(CloudThemeToken.textSizeSmallPlus)
+              .height(CloudThemeToken.rowHeightSm)
+              .onClick(() => { this.startBackup(); })
+          }
         }
         .width('100%')
-        .justifyContent(FlexAlign.Start)
+        .alignItems(VerticalAlign.Center)
       }
     }
     .width('100%')
@@ -3271,6 +3412,7 @@ export struct TabPictures {
       bottomLeft: CloudThemeToken.surfaceRadius,
       bottomRight: CloudThemeToken.surfaceRadius
     })
+    // 文字密集的浮层，在内容区、不在沉浸光感生效范围：半透明 surface 底 + 手写模糊出磨砂，下方日期不会透出来
     .backgroundColor(CloudThemeToken.surfaceTranslucent)
     .backdropBlur(18)
     .border({ width: CloudThemeToken.lineWidth, color: CloudThemeToken.line })
@@ -3286,6 +3428,42 @@ export struct TabPictures {
       .padding({ top: this.getHdsTitleBarBaseHeight() })
       .transition(TransitionEffect.OPACITY.animation({ duration: CloudThemeToken.defaultAnimationDuration }))
     }
+  }
+
+  /** 按「相册可见 + 前台 + 开关」增减智感握姿订阅；关掉开关时胶囊回到默认右侧。 */
+  private syncHoldingHand(): void {
+    if (!this.smartGripEnabled) {
+      HoldingHandUtil.stop(this.onGripSide);
+      this.moveSwitcher(GripSide.RIGHT);
+      return;
+    }
+    if (this.isActive && this.appInForeground) {
+      HoldingHandUtil.start(this.onGripSide);
+    } else {
+      HoldingHandUtil.stop(this.onGripSide);
+    }
+  }
+
+  private moveSwitcher(side: GripSide): void {
+    if (side === this.switcherSide) {
+      return;
+    }
+    // 页面不可见时直接换边，没必要播动画
+    if (!this.isActive) {
+      this.switcherSide = side;
+      return;
+    }
+    this.getUIContext().animateTo({ curve: curves.springMotion(GRIP_SLIDE_RESPONSE, GRIP_SLIDE_DAMPING) }, () => {
+      this.switcherSide = side;
+    });
+  }
+
+  /** 左侧时的横移量：落点固定在右侧，向左平移「容器宽 - 胶囊宽 - 两侧边距」。 */
+  private switcherOffsetX(): number {
+    if (this.switcherSide === GripSide.RIGHT) {
+      return 0;
+    }
+    return -Math.max(0, this.switcherAreaWidth - SWITCHER_WIDTH - CloudThemeToken.spacingSm * 2);
   }
 
   private selectSegment(value: GallerySegment): void {
@@ -3309,21 +3487,26 @@ export struct TabPictures {
       .fontColor(this.segment === value ? CloudThemeToken.onPrimary : CloudThemeToken.textPrimary)
       .backgroundColor(this.segment === value ? CloudThemeToken.primary : Color.Transparent)
       .borderRadius(SWITCHER_ITEM_SIZE / 2)
+      .hoverEffect(HoverEffect.Highlight)
       .onClick(() => { this.selectSegment(value); })
   }
 
-  /** Frosted vertical capsule pinned at the left-center to switch 时间 / 相册. */
+  /** Frosted vertical capsule at the vertical center to switch 时间 / 相册; right by default, left for a left-hand grip. */
   @Builder floatingSwitcher() {
     Column({ space: SWITCHER_GAP }) {
       this.switcherItem('时间', GallerySegment.TIME)
       this.switcherItem('相册', GallerySegment.ALBUM)
     }
     .padding(SWITCHER_PADDING)
+    // 压在照片上的文字胶囊，在内容区、不在沉浸光感生效范围：灰色薄底 + 手写模糊兜可读
     .backgroundColor('rgba(120, 120, 128, 0.22)')
     .backdropBlur(18)
     .borderRadius(SWITCHER_ITEM_SIZE / 2 + SWITCHER_PADDING)
-    .position({ x: CloudThemeToken.spacingSm, y: '50%' })
-    .markAnchor({ x: 0, y: '50%' })
+    // 落点固定在右侧（锚点放在胶囊右缘外 spacingSm 处再钉到容器右边缘），换到左侧靠 translate 横移，
+    // 首帧还不知道容器宽度时默认的右侧也能直接摆对
+    .position({ x: '100%', y: '50%' })
+    .markAnchor({ x: SWITCHER_WIDTH + CloudThemeToken.spacingSm, y: '50%' })
+    .translate({ x: this.switcherOffsetX() })
   }
 
   @Builder emptyStateBody(icon: ResourceStr, title: string, description: string, actionText: string) {
@@ -3364,7 +3547,8 @@ export struct TabPictures {
       .height(CloudThemeToken.iconBoxSm)
       .padding({ left: CloudThemeToken.spacingPanel, right: CloudThemeToken.spacingPage })
       .borderRadius(CloudThemeToken.controlRadiusRoundMd)
-      .backgroundColor(CloudThemeToken.surface)
+      // 同上：压在照片上的提示条，半透明 surface 底
+      .backgroundColor(CloudThemeToken.surfaceTranslucent)
       .justifyContent(FlexAlign.Center)
     }
     .width('100%')
@@ -3432,6 +3616,12 @@ export struct TabPictures {
         }
         .width('100%')
         .height('100%')
+        .onAreaChange((_old: Area, area: Area) => {
+          const width = Number(area.width);
+          if (Math.abs(width - this.switcherAreaWidth) > 0.5) {
+            this.switcherAreaWidth = width;
+          }
+        })
       }
     }
     .width('100%')

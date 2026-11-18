@@ -1,6 +1,9 @@
 import { LoginWithHuaweiIDButton, loginComponentManager } from '@kit.AccountKit';
-import { CommonTitle } from '../components/CommonTitle';
 import { RestoredCloudAccounts } from '../components/RestoredCloudAccounts';
+import { SubPageScaffold } from '../components/SubPageScaffold';
+import {
+  ChipTone, SettingGroup, SettingRow, SettingSectionTitle, SettingSwitchRow
+} from '../components/settings/SettingRows';
 import { CloudAccountProfile, CloudAccountProfiles } from '../model/cloudsync/CloudAccountProfile';
 import { CloudThemeToken } from '../model/CloudTheme';
 import Constant from '../model/Constant';
@@ -31,7 +34,12 @@ import appLogger from '../utils/AppLogger';
 
 @Component
 export struct CloudSyncPage {
+  // 宽屏在「我的」内容区内打开时由 TabMine 传入：标题栏左内边距（让出悬浮折叠键）与返回回调；
+  // 未传时 -1 / undefined，走默认 pagePadding 与 CloudRouter.pop()
+  @Prop titleStartPadding: number = -1
+  onBack?: () => void
   @StorageProp(Constant.NAV_BOTTOM_RECT_HEIGHT) bottomRectHeight: number = 0;
+  @StorageProp(Constant.SYSTEM_TOP_RECT_HEIGHT) topRectHeight: number = 0;
   // 只接受当前已验证华为身份的恢复结果，绝不从偏好里读任意 owner，也不塞演示账号
   @State private restoredProfiles: CloudAccountProfile[] = [];
   @State private probeBusy: boolean = false;
@@ -81,6 +89,7 @@ export struct CloudSyncPage {
         this.resolveStage();
       });
   private pageGeneration: number = 0;
+  private scroller: Scroller = new Scroller();
   private appContext?: common.ApplicationContext;
   private lifecycle: ApplicationStateChangeCallback = {
     onApplicationForeground: () => {},
@@ -724,55 +733,77 @@ export struct CloudSyncPage {
   }
 
   build() {
-    Column() {
-      CommonTitle({ title: '华为云同步' })
-      Scroll() {
-        Column({ space: CloudThemeToken.spacingPanel }) {
-          this.hero()
-
-          if (this.advice) {
-            this.adviceBanner()
-          }
-
-          if (this.stage === CloudSyncStage.READY) {
-            this.readyCard()
+    SubPageScaffold({
+      title: '华为云同步', startPadding: this.titleStartPadding, scroller: this.scroller, onBackClick: this.onBack
+    }) {
+      // 内容铺满全页、从标题栏底下滚过（顶部留出标题栏高度），上滑时标题栏出模糊材质
+      Scroll(this.scroller) {
+        Column({ space: CloudThemeToken.sectionGap }) {
+          if (this.stage === CloudSyncStage.CHECKING) {
+            this.checkingCard()
           } else {
-            this.featureCard()
-          }
+            this.hero()
 
-          if (this.stage === CloudSyncStage.NEEDS_HUAWEI) {
-            this.signInCard()
-          } else if (this.stage === CloudSyncStage.LOCKED) {
-            this.unlockCard()
-          }
+            if (this.advice) {
+              this.adviceBanner()
+            }
 
-          if (this.stage === CloudSyncStage.READY && this.otherDevices().length > 0) {
-            this.deviceSection()
-          }
+            if (this.stage === CloudSyncStage.READY) {
+              this.syncGroup()
+              if (this.otherDevices().length > 0) {
+                this.deviceSection()
+              }
+              if (this.restoredProfiles.length > 0) {
+                this.restoredSection()
+              }
+            } else {
+              this.featureCard()
 
-          if (this.restoredProfiles.length > 0) {
-            this.restoredSection()
-          }
+              if (this.stage === CloudSyncStage.NEEDS_HUAWEI) {
+                this.signInCard()
+              } else if (this.stage === CloudSyncStage.LOCKED) {
+                this.unlockCard()
+              }
+            }
 
-          this.footnote()
+            this.footnote()
 
-          if (DEBUG) {
-            this.debugCard()
+            if (DEBUG) {
+              this.debugCard()
+            }
           }
         }
         .width('100%')
         .constraintSize({ maxWidth: CloudThemeToken.loginContentMaxWidth })
-        .padding(CloudThemeToken.pagePadding)
+        .padding({
+          left: CloudThemeToken.pagePadding,
+          right: CloudThemeToken.pagePadding,
+          top: CloudThemeToken.hdsTitleBarHeight(this.topRectHeight) + CloudThemeToken.spacingXs,
+          bottom: this.bottomRectHeight + CloudThemeToken.pageBottomPadding
+        })
       }
-      .layoutWeight(1)
       .width('100%')
+      .height('100%')
       .align(Alignment.Top)
-      .scrollBar(BarState.Auto)
+      .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.Spring)
+    }
+  }
+
+  /** 身份还在查：给一个居中加载态，别让用户对着半空的科普卡以为页面坏了 */
+  @Builder private checkingCard() {
+    Column({ space: CloudThemeToken.spacingCard }) {
+      LoadingProgress()
+        .width(CloudThemeToken.cloudSyncHeroIconSize)
+        .height(CloudThemeToken.cloudSyncHeroIconSize)
+        .color(CloudThemeToken.primary)
+      Text('正在检查账号状态…')
+        .fontSize(CloudThemeToken.textSizeBody)
+        .fontColor(CloudThemeToken.textSecondary)
     }
     .width('100%')
-    .height('100%')
-    .padding({ bottom: this.bottomRectHeight + CloudThemeToken.spacingSm })
-    .backgroundColor(CloudThemeToken.background)
+    .padding({ top: CloudThemeToken.cloudSyncHeroSize, bottom: CloudThemeToken.cloudSyncHeroSize })
+    .alignItems(HorizontalAlign.Center)
   }
 
   private toneColor(tone: CloudSyncTone): ResourceColor {
@@ -809,30 +840,26 @@ export struct CloudSyncPage {
         .fontWeight(FontWeight.Bold)
         .fontColor(CloudThemeToken.textPrimary)
         .textAlign(TextAlign.Center)
-      Text('Cloudreve 站点地址、用户名和应用配置，存在你自己的华为云空间')
-        .fontSize(CloudThemeToken.textSizeBody)
-        .fontColor(CloudThemeToken.textSecondary)
-        .textAlign(TextAlign.Center)
       // 还没开通时挂一个"尚未同步"只会让人困惑：还没开通，同步什么
       if (CloudSyncStagePolicy.showsSyncStatus(this.stage)) {
-      Row({ space: CloudThemeToken.spacingMd }) {
-        Circle()
-          .width(CloudThemeToken.cloudSyncStatusDotSize)
-          .height(CloudThemeToken.cloudSyncStatusDotSize)
-          .fill(this.toneColor(this.syncDisplay.tone))
-        Text(this.syncDisplay.text)
-          .fontSize(CloudThemeToken.textSizeSmall)
-          .fontColor(CloudThemeToken.textSecondary)
-      }
-      .padding({
-        left: CloudThemeToken.cloudSyncStatusPaddingH,
-        right: CloudThemeToken.cloudSyncStatusPaddingH,
-        top: CloudThemeToken.cloudSyncStatusPaddingV,
-        bottom: CloudThemeToken.cloudSyncStatusPaddingV
-      })
-      .backgroundColor(CloudThemeToken.surface)
-      .border({ width: CloudThemeToken.lineWidth, color: CloudThemeToken.line })
-      .borderRadius(CloudThemeToken.cloudSyncStatusRadius)
+        Row({ space: CloudThemeToken.spacingMd }) {
+          Circle()
+            .width(CloudThemeToken.cloudSyncStatusDotSize)
+            .height(CloudThemeToken.cloudSyncStatusDotSize)
+            .fill(this.toneColor(this.syncDisplay.tone))
+          Text(this.syncDisplay.text)
+            .fontSize(CloudThemeToken.textSizeSmall)
+            .fontColor(CloudThemeToken.textSecondary)
+        }
+        .padding({
+          left: CloudThemeToken.cloudSyncStatusPaddingH,
+          right: CloudThemeToken.cloudSyncStatusPaddingH,
+          top: CloudThemeToken.cloudSyncStatusPaddingV,
+          bottom: CloudThemeToken.cloudSyncStatusPaddingV
+        })
+        .backgroundColor(CloudThemeToken.surface)
+        .border({ width: CloudThemeToken.lineWidth, color: CloudThemeToken.line })
+        .borderRadius(CloudThemeToken.cloudSyncStatusRadius)
       }
     }
     .width('100%')
@@ -851,7 +878,8 @@ export struct CloudSyncPage {
     .width('100%')
     .padding({ left: CloudThemeToken.spacingPanel, right: CloudThemeToken.spacingPanel })
     .backgroundColor(CloudThemeToken.surface)
-    .borderRadius(CloudThemeToken.cloudSyncCardRadius)
+    .borderRadius(CloudThemeToken.settingGroupRadius)
+    .clip(true)
   }
 
   @Builder private featureRow(icon: ResourceStr, iconBackground: ResourceColor,
@@ -917,69 +945,89 @@ export struct CloudSyncPage {
     .width('100%')
     .padding(CloudThemeToken.spacingPage)
     .backgroundColor(CloudThemeToken.surface)
-    .borderRadius(CloudThemeToken.cloudSyncCardRadius)
+    .borderRadius(CloudThemeToken.settingGroupRadius)
   }
 
-  /** 已登录华为账号但未解锁。IAP 未接入，按钮保持不可用，不给假的购买入口。 */
+  /**
+   * 已登录华为账号但未解锁。白卡 + 渐变按钮：与设置分组同构，付费入口不抢整页视觉，
+   * 品牌渐变只留在图标 tile 与主按钮两个锚点上。
+   */
   @Builder private unlockCard() {
     Column({ space: CloudThemeToken.spacingCard }) {
-      Text('一次购买 · 永久可用')
-        .fontSize(CloudThemeToken.cloudSyncTagTextSize)
-        .fontColor(CloudThemeToken.onPrimary)
-        .padding({
-          left: CloudThemeToken.cloudSyncTagPaddingH,
-          right: CloudThemeToken.cloudSyncTagPaddingH,
-          top: CloudThemeToken.cloudSyncTagPaddingV,
-          bottom: CloudThemeToken.cloudSyncTagPaddingV
+      Row({ space: CloudThemeToken.spacingMd }) {
+        Column() {
+          SymbolGlyph($r('sys.symbol.icloud_badge_arrow_2_circlepath'))
+            .fontSize(CloudThemeToken.cloudSyncUnlockTileIconSize)
+            .fontColor([CloudThemeToken.onPrimary])
+        }
+        .width(CloudThemeToken.cloudSyncUnlockTileSize)
+        .height(CloudThemeToken.cloudSyncUnlockTileSize)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(CloudThemeToken.cloudSyncUnlockTileRadius)
+        .linearGradient({
+          angle: CloudThemeToken.cloudSyncGradientAngle,
+          colors: [[CloudThemeToken.cloudSyncGradientStart, 0], [CloudThemeToken.cloudSyncGradientEnd, 1]]
         })
-        .backgroundColor(CloudThemeToken.cloudSyncBuyTagBackground)
-        .borderRadius(CloudThemeToken.cloudSyncTagRadius)
-      Text('解锁云同步')
-        .fontSize(CloudThemeToken.textSizeLargePlus)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(CloudThemeToken.onPrimary)
-        .width('100%')
-      Text('买断制，不订阅。同一华为账号下的所有设备都能用，换机、重装都不必再买。')
+        Column({ space: CloudThemeToken.spacingTiny }) {
+          Text('解锁云同步')
+            .fontSize(CloudThemeToken.textSizeLargePlus)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(CloudThemeToken.textPrimary)
+          Text('一次买断 · 永久可用')
+            .fontSize(CloudThemeToken.textSizeSmall)
+            .fontColor(CloudThemeToken.textSecondary)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Text('同一华为账号下的所有设备都能用，换机、重装都不必再买。')
         .fontSize(CloudThemeToken.textSizeSmallPlus)
-        .fontColor(CloudThemeToken.onPrimary)
-        .opacity(CloudThemeToken.cloudSyncBuyBodyOpacity)
+        .fontColor(CloudThemeToken.textSecondary)
         .width('100%')
+
       Row({ space: CloudThemeToken.spacingMd }) {
         // 价格取 AGC 里配置的本地化字符串，不在客户端写死
         Text(this.product?.price ?? '¥9.9')
           .fontSize(CloudThemeToken.textSizeDisplay)
           .fontWeight(FontWeight.Bold)
-          .fontColor(CloudThemeToken.onPrimary)
+          .fontColor(CloudThemeToken.textPrimary)
         Text('一次性')
           .fontSize(CloudThemeToken.textSizeSmall)
-          .fontColor(CloudThemeToken.onPrimary)
-          .opacity(CloudThemeToken.cloudSyncBuyBodyOpacity)
+          .fontColor(CloudThemeToken.textSecondary)
       }
       .alignItems(VerticalAlign.Bottom)
+      .width('100%')
+
       if (this.purchasable) {
         Button(this.purchaseBusy ? '处理中…' : '立即解锁')
           .width('100%')
           .enabled(!this.purchaseBusy)
-          .backgroundColor(CloudThemeToken.onPrimary)
-          .fontColor(CloudThemeToken.cloudSyncGradientEnd)
+          .fontColor(CloudThemeToken.onPrimary)
+          .borderRadius(CloudThemeToken.cloudSyncActionRadius)
+          .linearGradient({
+            angle: CloudThemeToken.cloudSyncGradientAngle,
+            colors: [[CloudThemeToken.cloudSyncGradientStart, 0], [CloudThemeToken.cloudSyncGradientEnd, 1]]
+          })
           .onClick(() => { this.startPurchase(); })
         Button('已购买过？恢复购买', { buttonStyle: ButtonStyleMode.TEXTUAL })
           .width('100%')
           .enabled(!this.purchaseBusy)
-          .fontColor(CloudThemeToken.onPrimary)
-          .opacity(CloudThemeToken.cloudSyncBuyBodyOpacity)
+          .fontColor(CloudThemeToken.textSecondary)
           .onClick(() => { this.restorePurchase(); })
       } else {
         Button('暂未开放')
           .width('100%')
           .enabled(false)
-          .backgroundColor(CloudThemeToken.cloudSyncBuyDisabledBackground)
-          .fontColor(CloudThemeToken.cloudSyncBuyDisabledText)
+          .backgroundColor(CloudThemeToken.surfaceSubtle)
+          .fontColor(CloudThemeToken.textSecondary)
           .opacity(1)
-        Text('当前版本尚不支持购买与恢复购买，开放后可在此一次解锁。')
+          .borderRadius(CloudThemeToken.cloudSyncActionRadius)
+        Text('当前版本尚不支持购买，开放后可在此一次解锁。')
           .fontSize(CloudThemeToken.textSizeSmall)
-          .fontColor(CloudThemeToken.onPrimary)
-          .opacity(CloudThemeToken.cloudSyncBuyBodyOpacity)
+          .fontColor(CloudThemeToken.textSecondary)
           .textAlign(TextAlign.Center)
           .width('100%')
       }
@@ -987,71 +1035,39 @@ export struct CloudSyncPage {
     .width('100%')
     .alignItems(HorizontalAlign.Start)
     .padding(CloudThemeToken.spacingPage)
-    .borderRadius(CloudThemeToken.cloudSyncCardRadius)
-    .linearGradient({
-      angle: CloudThemeToken.cloudSyncGradientAngle,
-      colors: [[CloudThemeToken.cloudSyncGradientStart, 0], [CloudThemeToken.cloudSyncGradientEnd, 1]]
-    })
+    .backgroundColor(CloudThemeToken.surface)
+    .borderRadius(CloudThemeToken.settingGroupRadius)
   }
 
-  /** 已解锁：日常态只保留开关与立即同步，不再重复科普 */
-  @Builder private readyCard() {
-    Column() {
-      Row({ space: CloudThemeToken.spacingSection }) {
-        Column({ space: CloudThemeToken.spacingTiny }) {
-          Text('自动同步')
-            .fontSize(CloudThemeToken.textSizeBodyPlus)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(CloudThemeToken.textPrimary)
-            .width('100%')
-          Text('账号增删后自动发布，延迟几秒合并成一次')
-            .fontSize(CloudThemeToken.textSizeSmallPlus)
-            .fontColor(CloudThemeToken.textSecondary)
-            .width('100%')
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-        Toggle({ type: ToggleType.Switch, isOn: this.autoSyncEnabled })
-          .selectedColor(CloudThemeToken.primary)
-          .onChange((isOn: boolean) => {
+  /** 已解锁：日常态用标准设置分组——开关 + 立即同步，不再重复科普 */
+  @Builder private syncGroup() {
+    Column({ space: CloudThemeToken.spacingXl }) {
+      SettingSectionTitle({ title: '同步' })
+      SettingGroup() {
+        SettingSwitchRow({
+          title: '自动同步',
+          desc: '账号增删后自动发布，延迟几秒合并成一次',
+          isOn: this.autoSyncEnabled,
+          onChange: (isOn: boolean) => {
             this.autoSyncEnabled = isOn;
             CloudSyncScheduler.setEnabled(isOn);
-          })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-      .padding({ top: CloudThemeToken.cloudSyncRowPaddingV, bottom: CloudThemeToken.cloudSyncRowPaddingV })
-
-      Divider().color(CloudThemeToken.line).strokeWidth(CloudThemeToken.lineWidth)
-
-      Row({ space: CloudThemeToken.spacingSection }) {
-        Column({ space: CloudThemeToken.spacingTiny }) {
-          Text('立即同步')
-            .fontSize(CloudThemeToken.textSizeBodyPlus)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(CloudThemeToken.textPrimary)
-            .width('100%')
+          }
+        })
+        SettingRow({
+          title: '立即同步',
           // 上方胶囊已经在说"已同步·多久前"，这里再说一遍是白占一行。
           // 换成胶囊给不了的信息：本机还有没有没发出去的变更
-          Text(this.hasPendingChanges ? '本机有变更尚未发布' : '本机状态已是最新')
-            .fontSize(CloudThemeToken.textSizeSmallPlus)
-            .fontColor(CloudThemeToken.textSecondary)
-            .width('100%')
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-        Button('同步', { buttonStyle: ButtonStyleMode.NORMAL })
-          .enabled(!this.probeBusy)
-          .onClick(() => { this.publishThenSync(); })
+          desc: this.hasPendingChanges ? '本机有变更尚未发布' : '本机状态已是最新',
+          divider: true,
+          showChevron: false,
+          tappable: !this.probeBusy,
+          rowEnabled: !this.probeBusy,
+          value: this.probeBusy ? '同步中…' : '同步',
+          onTap: () => { this.publishThenSync(); }
+        })
       }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-      .padding({ top: CloudThemeToken.cloudSyncRowPaddingV, bottom: CloudThemeToken.cloudSyncRowPaddingV })
     }
     .width('100%')
-    .padding({ left: CloudThemeToken.spacingPanel, right: CloudThemeToken.spacingPanel })
-    .backgroundColor(CloudThemeToken.surface)
-    .borderRadius(CloudThemeToken.cloudSyncCardRadius)
   }
 
   /** 只在"不动手就永远不会好"的时候出现。跳转按钮刻意不做：真机上那个 want 解析不了 */
@@ -1078,7 +1094,7 @@ export struct CloudSyncPage {
     .alignItems(VerticalAlign.Top)
     .padding(CloudThemeToken.spacingPanel)
     .backgroundColor(CloudThemeToken.dangerSoft)
-    .borderRadius(CloudThemeToken.cloudSyncCardRadius)
+    .borderRadius(CloudThemeToken.settingGroupRadius)
   }
 
   /**
@@ -1086,119 +1102,58 @@ export struct CloudSyncPage {
    * 也顺带解释了为什么删除能同步过去、为什么两台设备不会互相覆盖。
    */
   @Builder private deviceSection() {
-    Column({ space: CloudThemeToken.spacingMd }) {
-      Row({ space: CloudThemeToken.spacingXl }) {
-        Text('其它设备')
-          .fontSize(CloudThemeToken.textSizeBodyPlus)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(CloudThemeToken.textPrimary)
-        Text(`${this.otherDevices().length} 台`)
-          .fontSize(CloudThemeToken.textSizeSmall)
-          .fontColor(CloudThemeToken.textSecondary)
+    Column({ space: CloudThemeToken.spacingXl }) {
+      SettingSectionTitle({ title: `其它设备 · ${this.otherDevices().length} 台` })
+      SettingGroup() {
+        ForEach(this.otherDevices(), (device: CloudDeviceSummary, index: number) => {
+          SettingRow({
+            // 老版本写的文件没有设备名，退回一句中性描述，不拿随机标记糊弄用户
+            title: device.deviceName ?? '未命名设备',
+            desc: `${device.profileCount} 个账号 · ${CloudSyncStatusText.describeUpdatedAt(device.updatedAt)}`,
+            divider: index > 0,
+            chipText: '移除',
+            chipTone: ChipTone.DANGER,
+            showChevron: false,
+            onTap: () => { this.confirmForgetDevice(device); }
+          })
+        }, (device: CloudDeviceSummary) => device.deviceTag)
+        SettingRow({
+          title: '从其它设备恢复账号',
+          divider: true,
+          tappable: !this.probeBusy,
+          rowEnabled: !this.probeBusy,
+          onTap: () => { this.restoreIntoProfiles(); }
+        })
       }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-
-    Column() {
-      ForEach(this.otherDevices(), (device: CloudDeviceSummary, index: number) => {
-        Column() {
-          Row({ space: CloudThemeToken.spacingSection }) {
-            SymbolGlyph($r('sys.symbol.mobiledata_and_cloud'))
-              .fontSize(CloudThemeToken.iconXl)
-              .fontColor([CloudThemeToken.primary])
-            Column({ space: CloudThemeToken.spacingTiny }) {
-              // 老版本写的文件没有设备名，退回一句中性描述，不拿随机标记糊弄用户
-              Text(device.deviceName ?? '未命名设备')
-                .fontSize(CloudThemeToken.textSizeBodyPlus)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(CloudThemeToken.textPrimary)
-                .maxLines(CloudThemeToken.singleColumnMaxCount)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .width('100%')
-              Text(`${device.profileCount} 个账号 · ${CloudSyncStatusText.describeUpdatedAt(device.updatedAt)}`)
-                .fontSize(CloudThemeToken.textSizeSmall)
-                .fontColor(CloudThemeToken.textSecondary)
-                .width('100%')
-            }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start)
-            Text('移除')
-              .fontSize(CloudThemeToken.textSizeSmallPlus)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(CloudThemeToken.danger)
-              .padding({
-                left: CloudThemeToken.cloudSyncGoPaddingH,
-                right: CloudThemeToken.cloudSyncGoPaddingH,
-                top: CloudThemeToken.cloudSyncGoPaddingV,
-                bottom: CloudThemeToken.cloudSyncGoPaddingV
-              })
-              .border({ width: CloudThemeToken.lineWidth, color: CloudThemeToken.line })
-              .borderRadius(CloudThemeToken.cloudSyncGoRadius)
-              .onClick(() => { this.confirmForgetDevice(device); })
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-          .padding({ top: CloudThemeToken.spacingSection, bottom: CloudThemeToken.spacingSection })
-
-          if (index < this.otherDevices().length - CloudThemeToken.lineWidth) {
-            Divider().color(CloudThemeToken.line).strokeWidth(CloudThemeToken.lineWidth)
-          }
-        }
+      Text('取回账号只会新增，不会覆盖已登录的账号；重装换机后遗留的旧记录可直接移除。')
+        .fontSize(CloudThemeToken.textSizeSmall)
+        .fontColor(CloudThemeToken.textSecondary)
+        .padding({ left: CloudThemeToken.spacingSection })
         .width('100%')
-      }, (device: CloudDeviceSummary) => device.deviceTag)
     }
     .width('100%')
-    .padding({ left: CloudThemeToken.spacingPanel, right: CloudThemeToken.spacingPanel })
-    .backgroundColor(CloudThemeToken.surface)
-    .borderRadius(CloudThemeToken.cloudSyncCardRadius)
-
-    Button('从其它设备恢复账号', { buttonStyle: ButtonStyleMode.NORMAL })
-      .width('100%')
-      .enabled(!this.probeBusy)
-      .onClick(() => { this.restoreIntoProfiles(); })
-    Text('取回账号只会新增，不会覆盖或删除这台设备上已登录的账号。')
-      .fontSize(CloudThemeToken.textSizeSmall)
-      .fontColor(CloudThemeToken.textSecondary)
-      .width('100%')
-    Text('重装或换机后这里可能留下已经不用的旧记录，可以直接移除。')
-      .fontSize(CloudThemeToken.textSizeSmall)
-      .fontColor(CloudThemeToken.textSecondary)
-      .width('100%')
   }
 
   @Builder private restoredSection() {
-    Column({ space: CloudThemeToken.spacingMd }) {
-      Row({ space: CloudThemeToken.spacingXl }) {
-        Text('恢复的账号')
-          .fontSize(CloudThemeToken.textSizeBodyPlus)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(CloudThemeToken.textPrimary)
-        Text(`${this.restoredProfiles.length}`)
-          .fontSize(CloudThemeToken.textSizeSmall)
-          .fontColor(CloudThemeToken.textSecondary)
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
+    Column({ space: CloudThemeToken.spacingXl }) {
+      SettingSectionTitle({ title: `恢复的账号 · ${this.restoredProfiles.length}` })
       Text('站点地址和用户名已经取回，密码需要你再输一次。')
+        .fontSize(CloudThemeToken.textSizeSmall)
+        .fontColor(CloudThemeToken.textSecondary)
+        .padding({ left: CloudThemeToken.spacingSection })
+        .width('100%')
+      RestoredCloudAccounts({ profiles: this.restoredProfiles, signedInKeys: this.signedInKeys })
+      Button('清除恢复记录', { buttonStyle: ButtonStyleMode.TEXTUAL })
+        .width('100%')
+        .fontColor(CloudThemeToken.danger)
+        .enabled(!this.probeBusy)
+        .onClick(() => { this.confirmClearRestored(); })
+      Text('只清除这台设备上的恢复记录，云端快照和别的设备不受影响。')
         .fontSize(CloudThemeToken.textSizeSmall)
         .fontColor(CloudThemeToken.textSecondary)
         .width('100%')
     }
     .width('100%')
-    .alignItems(HorizontalAlign.Start)
-    RestoredCloudAccounts({ profiles: this.restoredProfiles, signedInKeys: this.signedInKeys })
-    Button('清除恢复记录', { buttonStyle: ButtonStyleMode.NORMAL })
-      .width('100%')
-      .fontColor(CloudThemeToken.danger)
-      .enabled(!this.probeBusy)
-      .onClick(() => { this.confirmClearRestored(); })
-    Text('只清除这台设备上的恢复记录，云端快照和别的设备不受影响。')
-      .fontSize(CloudThemeToken.textSizeSmall)
-      .fontColor(CloudThemeToken.textSecondary)
-      .width('100%')
   }
 
   @Builder private footnote() {

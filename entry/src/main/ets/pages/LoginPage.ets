@@ -1568,7 +1568,7 @@ export struct LoginPage {
         .alignItems(HorizontalAlign.Center)
       }
     }
-    .alignItems(ItemAlign.End)
+    .alignItems(VerticalAlign.Bottom)
   }
 
   @Builder userSwitchSheet() {

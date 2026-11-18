@@ -479,6 +479,10 @@ export class CloudThemeToken {
   static readonly cloudSyncHeroRadius: number = 22
   static readonly cloudSyncHeroIconSize: number = 38
   static readonly cloudSyncHeroTopPadding: number = 18
+  // 解锁卡左上的渐变图标 tile：比 hero 小一档，只当品牌锚点不抢主标题
+  static readonly cloudSyncUnlockTileSize: number = 44
+  static readonly cloudSyncUnlockTileRadius: number = 13
+  static readonly cloudSyncUnlockTileIconSize: number = 22
   static readonly cloudSyncStatusRadius: number = 14
   static readonly cloudSyncStatusDotSize: number = 6
   static readonly cloudSyncStatusPaddingH: number = 12
@@ -492,22 +496,11 @@ export class CloudThemeToken {
   static readonly cloudSyncGoRadius: number = 14
   static readonly cloudSyncGoPaddingH: number = 13
   static readonly cloudSyncGoPaddingV: number = 5
-  static readonly cloudSyncTagRadius: number = 8
-  static readonly cloudSyncTagPaddingH: number = 8
-  static readonly cloudSyncTagPaddingV: number = 2
-  static readonly cloudSyncTagTextSize: number = 11
   static readonly cloudSyncNoteIconSize: number = 15
   static readonly cloudSyncDebugDashWidth: number = 1
   static readonly cloudSyncGradientAngle: number = 145
   // 正式入口的主行动按钮，和卡片圆角拉开一档才不显得是卡片的一部分
   static readonly cloudSyncActionRadius: number = 20
-  // 渐变卡上的说明文字：压到 0.9 既能退到标题后面，又不至于在浅色渐变上糊掉
-  static readonly cloudSyncBuyBodyOpacity: number = 0.9
-  static readonly cloudSyncBuyTagBackground: ResourceColor = 'rgba(255, 255, 255, 0.22)'
-  // 渐变卡上的失效按钮：系统默认的 disabled 灰压在蓝底上几乎看不见，
-  // 改成半透明白底 + 实心白字——看得出不可点，但字要读得清
-  static readonly cloudSyncBuyDisabledBackground: ResourceColor = 'rgba(255, 255, 255, 0.24)'
-  static readonly cloudSyncBuyDisabledText: ResourceColor = 'rgba(255, 255, 255, 0.75)'
   // 官方华为账号图标按钮的内边距与边长：边长取 iconRadius 的两倍，对齐 smallIconButtonSize
   static readonly loginFooterIconPadding: number = 5
   static readonly loginFooterHuaweiIconRadius: number = 18

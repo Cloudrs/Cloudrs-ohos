@@ -66,6 +66,8 @@ class Constant {
 
   STORAGE_POLICY_REMOTE: string = 'remote'
 
+  STORAGE_POLICY_OSS: string = 'oss'
+
   REMOTE_NODE_UPLOAD_URL_COUNT: number = 1
 
   REQUEST_METHOD_GET: string = 'GET'

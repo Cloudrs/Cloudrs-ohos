@@ -27,6 +27,8 @@ export interface PhotoBackupSessionData {
   chunkSize: number
   uploadUrls: string[]
   credential: string
+  /** 云存储策略（oss 等）的完成回调地址：分片全部传完后请求它触发服务端组装与回调 */
+  completeUrl: string
   storagePolicyType: string
   storagePolicyRelay: boolean
   /** 服务端返回的过期时间，秒级或毫秒级；读取时按当前时钟归一处理 */
@@ -58,6 +60,8 @@ class PhotoBackupSessionStoreImpl {
       const payload = JSON.parse(raw) as PhotoBackupSessionsPayload;
       (payload.sessions ?? []).forEach((data: PhotoBackupSessionData) => {
         if (data.itemId && data.itemId.length > 0) {
+          // 旧版本存档没有 completeUrl 字段，归一为空串，避免上游拿到 undefined
+          data.completeUrl = data.completeUrl ?? '';
           this.cache.set(data.itemId, data);
         }
       });

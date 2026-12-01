@@ -7,6 +7,8 @@ import { FileSystemUtil } from './FileSystemUtil';
 import { ApiErrorUtil } from './ApiErrorUtil';
 import UploadConflictResolver from './UploadConflictResolver';
 import AppLogger from './AppLogger';
+import { http } from '@kit.NetworkKit';
+import fs from '@ohos.file.fs';
 
 const TAG: string = 'PhotoBackupUploader';
 
@@ -50,6 +52,10 @@ export class PhotoBackupUploadInterrupted extends Error {
  * 塞进文件 Tab 的传输列表。sessionId 存到独立的 PhotoBackupSessionStore，
  * 让「暂停 / 关闭备份 / App 被杀 / 网络断」都能显式 deleteUploadSession，
  * 从根上避免 Cloudreve 侧 orphan session 占位导致父目录/文件删不掉。
+ *
+ * 存储策略支持：local / remote 走 native chunk API；oss 走 uploadOssChunks
+ * （预签名分片直传 + completeUrl 完成回调）；其余云存储（s3/cos/obs/ks3/qiniu）
+ * 仍不支持，显式报错。
  */
 class PhotoBackupUploaderImpl {
   async uploadOne(
@@ -88,7 +94,10 @@ class PhotoBackupUploaderImpl {
         }
         return err.reason;
       }
-      // 真失败（网络 / 服务端）：主动 delete session 防 orphan，再向上抛
+      // 真失败（网络 / 服务端）：主动 delete session 防 orphan，错误详情必须落日志——
+      // 失败项只会在传输列表里显示一句摘要，没有这行日志就无从取证
+      const message = err instanceof Error ? err.message : String(err);
+      AppLogger.error(TAG, `upload failed ${fileName} (session=${session.sessionId}): ${message}`);
       await this.deleteSession(remotePath, session.sessionId);
       PhotoBackupSessionStore.remove(itemId);
       throw err instanceof Error ? err : new Error(String(err));
@@ -199,6 +208,7 @@ class PhotoBackupUploaderImpl {
       chunkSize: created.chunkSize,
       uploadUrls: created.uploadUrls ?? [],
       credential: created.credential ?? '',
+      completeUrl: created.completeUrl ?? '',
       storagePolicyType: created.storagePolicyType ?? '',
       storagePolicyRelay: created.storagePolicyRelay ?? false,
       expiresAt: created.expires,
@@ -248,10 +258,19 @@ class PhotoBackupUploaderImpl {
     const uploadUrls = session.uploadUrls;
     const relay = session.storagePolicyRelay;
     const storagePolicyType = session.storagePolicyType;
-    // 只支持 local / remote 存储策略下的移动端分片；云存储 relay 需要 completeUrl 回调，暂不支持
+    // 云存储策略（oss）：分片直传预签名 URL + 完成回调，见 uploadOssChunks。
+    // 其余云存储（s3/cos/obs/ks3/qiniu 等）完成动作各不相同（s3 系要拼 XML 分片清单、
+    // obs 走独立签名），仍未支持，保持原来的显式报错。
     if (uploadUrls.length > 0 && !relay && storagePolicyType !== Constant.STORAGE_POLICY_LOCAL
         && storagePolicyType !== Constant.STORAGE_POLICY_REMOTE) {
-      throw new Error(`当前存储策略(${storagePolicyType})需要云存储完成回调，暂不支持移动端分片上传`);
+      if (storagePolicyType !== Constant.STORAGE_POLICY_OSS) {
+        throw new Error(`当前存储策略(${storagePolicyType})需要云存储完成回调，暂不支持移动端分片上传`);
+      }
+      if ((session.completeUrl ?? '').length === 0) {
+        throw new Error(`服务端未返回 ${storagePolicyType} 策略的完成回调地址（completeUrl），无法移动端直传`);
+      }
+      await this.uploadOssChunks(itemId, cachePath, session, total, callbacks);
+      return;
     }
     const chunkSize = session.chunkSize > 0 ? session.chunkSize : total;
     const useRemoteNode = uploadUrls.length === Constant.REMOTE_NODE_UPLOAD_URL_COUNT && !relay
@@ -299,6 +318,163 @@ class PhotoBackupUploaderImpl {
         PhotoBackupSessionStore.updateProgress(itemId, offset, index);
         lastPersistAt = now;
       }
+    }
+  }
+
+  /**
+   * 云存储策略（oss）的移动端直传：分片 PUT 到会话返回的预签名 URL，全部传完后
+   * 请求 completeUrl 触发服务端组装与回调。请求形态与官方前端 OSS 上传器一致
+   * （cloudreve/frontend 仓库 Uploader/core/api 的 s3LikeUploadChunk / s3LikeFinishUpload）：
+   * - 分片：PUT upload_urls[i]，body 为分片原文，header 仅 content-type: application/octet-stream
+   * - 完成：POST completeUrl，不允许携带 body（x-oss-complete-all 与 body 互斥，
+   *   否则 400），header 必须与服务端预签名声明完全一致：content-type:
+   *   application/octet-stream + x-oss-complete-all: yes（免 XML 分片清单）+
+   *   x-oss-forbid-overwrite: true，另显式补 content-length: 0（详见 finishOssUpload
+   *   注释的头约束清单）
+   * 预签名 URL 已把 partNumber 和签名编进地址，追加任何查询参数都会导致签名校验
+   * 失败 —— 所以不能复用 native 的 uploadLocalFileChunkToUrl*（它们会附加 chunk=
+   * 参数且用 POST）。分片整块读进内存：备份以照片为主，单分片通常只有几 MB；
+   * 超过 chunkSize（默认 25MB）的视频也只是每次一个分片的大小。
+   */
+  private async uploadOssChunks(
+    itemId: string,
+    cachePath: string,
+    session: PhotoBackupSessionData,
+    total: number,
+    callbacks?: PhotoBackupUploadCallbacks
+  ): Promise<void> {
+    const chunkSize = session.chunkSize > 0 ? session.chunkSize : total;
+    const chunkCount = Math.ceil(total / chunkSize);
+    if (session.uploadUrls.length < chunkCount) {
+      throw new Error(`上传会话分片地址不足：需要 ${chunkCount} 片，服务端只给了 ${session.uploadUrls.length} 个`);
+    }
+    let index = session.chunkIndex;
+    let offset = index * chunkSize;
+    let lastPersistAt = 0;
+    while (offset < total) {
+      this.throwIfInterrupted(callbacks, itemId, offset, index);
+      const length = Math.min(chunkSize, total - offset);
+      if (index >= session.uploadUrls.length) {
+        throw new Error(`分片序号越界：index=${index}，会话只有 ${session.uploadUrls.length} 个分片地址`);
+      }
+      const uploaded = await this.putFileChunkToUrl(cachePath, offset, length, session.uploadUrls[index]);
+      if (uploaded < length) {
+        // 与 local/remote 路径同一原则：本地文件比登记的 total 短时宁可明确失败，
+        // 也不要在云端留下内容残缺的文件
+        throw new Error(`分片 ${index} 只上传了 ${uploaded} / ${length} 字节，已中止以免在云端留下坏文件`);
+      }
+      offset += uploaded;
+      index++;
+      if (callbacks?.onProgress) {
+        callbacks.onProgress(Math.min(offset, total));
+      }
+      const now = new Date().getTime();
+      if (offset >= total || now - lastPersistAt > Constant.TRANSFER_PERSIST_INTERVAL_MS) {
+        PhotoBackupSessionStore.updateProgress(itemId, offset, index);
+        lastPersistAt = now;
+      }
+    }
+    AppLogger.info(TAG, `all ${index} chunks uploaded, finishing cloud upload`);
+    await this.finishOssUpload(session.completeUrl ?? '');
+    PhotoBackupSessionStore.updateProgress(itemId, total, index);
+  }
+
+  /**
+   * 完成回调。这条请求的约束（均已实测/读源码确认）：
+   * - 服务端预签名（oss.go Token 的 RequestCommon.Headers）声明了三个头：
+   *   Content-Type: application/octet-stream + x-oss-complete-all: yes +
+   *   x-oss-forbid-overwrite: true。OSS V4 会把实际携带的 content-type 计入
+   *   规范化头，所以这三个必须原样携带：实测少 content-type 或值不符均 403
+   *   SignatureDoesNotMatch；三头齐全（即使多带 content-length: 0，该头不参与
+   *   签名）返回 200；
+   * - OSS 语义：带 x-oss-complete-all 时禁止携带非空 body，否则 400
+   *   InvalidArgument ("Should not specify both complete all header and http body")；
+   * - OHOS http 的 POST 一律拒绝空 body：空字符串与零长 ArrayBuffer 在 netstack
+   *   napi 层 GetRequestBody 就被参数错误拒绝（request_context.cpp "if body is
+   *   empty, return false, or curl will wait for body"），所以既不能传空串也不能
+   *   传零长 ArrayBuffer —— 必须完全不设置 extraData；
+   * - 完全不设置 extraData 时 netstack 不会自动补 Content-Length，而 curl 对无
+   *   POSTFIELDS 的 CUSTOMREQUEST POST 也不补，OSS 会回 411 —— 因此显式声明
+   *   content-length: 0（该头不参与签名，不影响校验）。
+   * 返回 200 即分片组装完成；OSS 随后同步回调 Cloudreve 落库（回调失败时 OSS 回
+   * 203 并带错误体，会被下方状态码校验拦下），所以这里结束后文件已可用。
+   */
+  private async finishOssUpload(completeUrl: string): Promise<void> {
+    await this.cloudHttpRequest(http.RequestMethod.POST, completeUrl, undefined,
+      {
+        'content-type': 'application/octet-stream',
+        'content-length': '0',
+        'x-oss-complete-all': 'yes',
+        'x-oss-forbid-overwrite': 'true'
+      });
+  }
+
+  /** 把文件 [offset, offset+length) 的内容 PUT 到预签名地址，返回实际发送的字节数。 */
+  private async putFileChunkToUrl(cachePath: string, offset: number, length: number,
+    url: string): Promise<number> {
+    const file = fs.openSync(cachePath, fs.OpenMode.READ_ONLY);
+    let readLen = 0;
+    let buffer: ArrayBuffer = new ArrayBuffer(0);
+    try {
+      buffer = new ArrayBuffer(length);
+      readLen = fs.readSync(file.fd, buffer, { offset: offset, length: length });
+    } finally {
+      fs.closeSync(file);
+    }
+    if (readLen <= 0) {
+      return 0;
+    }
+    if (readLen < length) {
+      buffer = buffer.slice(0, readLen);
+    }
+    await this.cloudHttpRequest(http.RequestMethod.PUT, url, buffer,
+      { 'content-type': 'application/octet-stream' });
+    return readLen;
+  }
+
+  /**
+   * 云存储直传的裸 HTTP 请求。预签名把方法、路径（含查询串）都编进了签名，请求
+   * 不带任何额外鉴权；OSS 对这类请求只认 200（203 = 完成回调失败，4xx/5xx = 签名
+   * 或权限问题），失败时把响应体前 300 字节带出来并落日志，便于定位问题。
+   */
+  private async cloudHttpRequest(method: http.RequestMethod, url: string,
+    body: ArrayBuffer | string | undefined, headers: Record<string, string>): Promise<string> {
+    const client = http.createHttp();
+    try {
+      // body 为 undefined 时不设置 extraData：netstack 对「无 extraData 的 POST」
+      // 不走 body 分支，请求不带 body 上行（配合显式 content-length: 0 头）；
+      // 一旦把 extraData 设成空串/零长 ArrayBuffer 反而会在 napi 参数校验被拒
+      const requestOptions: http.HttpRequestOptions = {
+        method: method,
+        header: headers,
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 15000,
+        readTimeout: 300000,
+        usingCache: false
+      };
+      if (body !== undefined) {
+        requestOptions.extraData = body;
+      }
+      const response = await client.request(url, requestOptions);
+      const code = response.responseCode;
+      if (code !== Constant.HTTP_STATUS_OK) {
+        const result = response.result;
+        const detail = typeof result === 'string' ? result.slice(0, 300) : '';
+        const message = `云存储直传失败（${code}）：${detail}`;
+        AppLogger.error(TAG, message);
+        throw new Error(message);
+      }
+      return response.result as string;
+    } catch (err) {
+      // 非 200 的业务失败已在上面记录过；这里兜住网络层异常（DNS/超时/参数错误等）
+      if (err instanceof Error && err.message.startsWith('云存储直传失败')) {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      AppLogger.error(TAG, `云存储直传请求异常（${method}）：${message}`);
+      throw err instanceof Error ? err : new Error(String(err));
+    } finally {
+      client.destroy();
     }
   }
 
